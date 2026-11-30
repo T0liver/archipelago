@@ -1,5 +1,6 @@
 import {
   Camera,
+  CircleHelp,
   CloudRain,
   Compass,
   Dices,
@@ -52,6 +53,7 @@ export interface TopStudioBarProps {
   room: MultiplayerRoomSnapshot;
   cameraPreset: CameraPreset;
   archipelagoOpen: boolean;
+  shortcutsOpen?: boolean;
   sandboxSeedPhrase: string;
   onSandboxSeedPhraseChange: (phrase: string) => void;
   onSwitchHome: () => void;
@@ -63,6 +65,7 @@ export interface TopStudioBarProps {
   onToggleArchipelago: () => void;
   onOpenExport: () => void;
   onEnterCornerMode: () => void;
+  onToggleShortcuts?: () => void;
 }
 
 function BiomeIcon({ biome }: { biome: BiomeId }) {
@@ -99,6 +102,7 @@ export function TopStudioBar({
   room,
   cameraPreset,
   archipelagoOpen,
+  shortcutsOpen = false,
   sandboxSeedPhrase,
   onSandboxSeedPhraseChange,
   onSwitchHome,
@@ -110,6 +114,7 @@ export function TopStudioBar({
   onToggleArchipelago,
   onOpenExport,
   onEnterCornerMode,
+  onToggleShortcuts,
 }: TopStudioBarProps) {
   const currentBiome = world.homeIsland.seed.biome;
   const currentMood = world.mood;
@@ -197,7 +202,7 @@ export function TopStudioBar({
                 key={biomeId}
                 type="button"
                 onClick={() => onSelectBiome(biomeId)}
-                title={`${meta.coveTitle} · ${meta.instrumentLabel}`}
+                title={`${meta.coveTitle} · ${meta.instrumentLabel} (Shortcut: B)`}
                 className={`flex items-center gap-1 rounded-lg px-2 py-1.5 font-medium transition ${
                   active
                     ? 'bg-white/16 text-white border border-white/20 shadow-sm'
@@ -227,7 +232,7 @@ export function TopStudioBar({
                 key={moodId}
                 type="button"
                 onClick={() => onSelectMood(moodId)}
-                title={`${meta.label} — ${meta.atmosphereHint}`}
+                title={`${meta.label} — ${meta.atmosphereHint} (Shortcut: M)`}
                 className={`flex items-center gap-1 rounded-lg px-2 py-1.5 font-medium transition ${
                   active
                     ? 'bg-amber-400/20 text-amber-100 border border-amber-300/30 shadow-sm'
@@ -249,9 +254,9 @@ export function TopStudioBar({
         >
           {(
             [
-              { id: 'isometric_home', label: 'Home', icon: Compass },
-              { id: 'archipelago_overview', label: 'Overview', icon: Eye },
-              { id: 'cozy_orbit', label: 'Orbit', icon: Orbit },
+              { id: 'isometric_home', label: 'Home', keyHint: '1', icon: Compass },
+              { id: 'archipelago_overview', label: 'Overview', keyHint: '2', icon: Eye },
+              { id: 'cozy_orbit', label: 'Orbit', keyHint: '3', icon: Orbit },
             ] as const
           ).map((cam) => {
             const Icon = cam.icon;
@@ -266,7 +271,7 @@ export function TopStudioBar({
                     ? 'bg-white/16 text-stone-50 border border-white/20'
                     : 'text-stone-300 hover:bg-white/8 hover:text-stone-100 border border-transparent'
                 }`}
-                title={`${cam.label} camera view`}
+                title={`${cam.label} camera view (Shortcut: ${cam.keyHint})`}
               >
                 <Icon className="h-3.5 w-3.5" />
                 <span className="hidden xl:inline">{cam.label}</span>
@@ -277,7 +282,7 @@ export function TopStudioBar({
 
         <div className="hidden h-5 w-px bg-white/12 sm:block" />
 
-        {/* Archipelago Bridges, Postcard Export & Corner Mode Actions */}
+        {/* Archipelago Bridges, Postcard Export, Corner Mode & Shortcuts Actions */}
         <div className="flex items-center gap-1.5">
           <button
             type="button"
@@ -321,6 +326,22 @@ export function TopStudioBar({
             <Minimize2 className="h-3.5 w-3.5 text-stone-300" />
             <span className="hidden 2xl:inline">Corner</span>
           </button>
+
+          {onToggleShortcuts && (
+            <button
+              type="button"
+              onClick={onToggleShortcuts}
+              className={`flex items-center justify-center rounded-xl px-2 py-1.5 font-semibold transition border ${
+                shortcutsOpen
+                  ? 'bg-amber-500/25 text-amber-100 border-amber-400/40'
+                  : 'bg-white/[0.05] text-stone-300 border-white/12 hover:bg-white/12 hover:text-stone-100'
+              }`}
+              title="Keyboard Shortcuts (?)"
+              aria-label="Keyboard Shortcuts"
+            >
+              <CircleHelp className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
       </div>
 

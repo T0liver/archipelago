@@ -106,10 +106,19 @@ export function getNeighborWorldCenter(dockIndex: NeighborDockIndex): { x: numbe
   };
 }
 
+const BLUEPRINT_CACHE_MAX = 256;
+const blueprintMemoCache = new Map<string, IslandBlueprint>();
+
 /**
  * Deterministically builds chamfered hex-terraced terrain cells and non-overlapping prop anchor slots.
  */
 export function generateIslandBlueprint(seed: IslandSeed): IslandBlueprint {
+  const cacheKey = `${seed.seed >>> 0}:${seed.biome}:${seed.name}`;
+  const cached = blueprintMemoCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
   const rng = createPrng(seed.seed);
   const coveAngle = rng() * Math.PI * 2;
   const peakAngle = coveAngle + Math.PI * (0.75 + rng() * 0.5);
@@ -352,11 +361,19 @@ export function generateIslandBlueprint(seed: IslandSeed): IslandBlueprint {
     });
   }
 
-  return {
+  const built: IslandBlueprint = {
     seed,
     cells,
     slots,
   };
+  if (blueprintMemoCache.size >= BLUEPRINT_CACHE_MAX) {
+    const oldestKey = blueprintMemoCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      blueprintMemoCache.delete(oldestKey);
+    }
+  }
+  blueprintMemoCache.set(cacheKey, built);
+  return built;
 }
 
 /**

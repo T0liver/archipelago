@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import {
   generateIslandBlueprint,
+  type BiomeId,
   type FocusPhase,
   type IslandBlueprint,
   type IslandSeed,
@@ -13,6 +14,30 @@ export interface IslandBadgeInfo {
   statusLabel: string;
 }
 
+function getBiomeHarborLightStyle(biome: BiomeId): {
+  color: number;
+  distance: number;
+  dayBase: number;
+  nightBoost: number;
+} {
+  switch (biome) {
+    case 'fjord':
+      // Extra-cozy warm hearth glow against dark Nordic basalt cliffs
+      return { color: 0xff9642, distance: 22, dayBase: 0.58, nightBoost: 2.25 };
+    case 'sakura':
+      return { color: 0xffc098, distance: 19, dayBase: 0.3, nightBoost: 1.75 };
+    case 'tropical':
+      return { color: 0xffcf7a, distance: 19, dayBase: 0.28, nightBoost: 1.65 };
+    case 'pine':
+      return { color: 0xffb469, distance: 18, dayBase: 0.28, nightBoost: 1.7 };
+  }
+}
+
+export interface SharedTerrainMaterials {
+  cliffMaterial: THREE.MeshStandardMaterial;
+  capMaterial: THREE.MeshStandardMaterial;
+}
+
 export class IslandMeshGroup {
   public readonly group: THREE.Group;
   public readonly islandId: string;
@@ -23,7 +48,9 @@ export class IslandMeshGroup {
   private capMesh: THREE.Mesh;
   private cliffMaterial: THREE.MeshStandardMaterial;
   private capMaterial: THREE.MeshStandardMaterial;
+  private readonly ownsTerrainMaterials: boolean;
   private harborLight: THREE.PointLight;
+  private lightStyle: ReturnType<typeof getBiomeHarborLightStyle>;
 
   private badgeSprite: THREE.Sprite | null = null;
   private badgeTexture: THREE.CanvasTexture | null = null;
@@ -35,11 +62,13 @@ export class IslandMeshGroup {
     seed: IslandSeed,
     worldX: number,
     worldZ: number,
-    badge?: IslandBadgeInfo
+    badge?: IslandBadgeInfo,
+    cachedBlueprint?: IslandBlueprint,
+    sharedMaterials?: SharedTerrainMaterials
   ) {
     this.islandId = islandId;
     this.seedKey = `${seed.seed}:${seed.biome}:${seed.name}`;
-    this.blueprint = generateIslandBlueprint(seed);
+    this.blueprint = cachedBlueprint ?? generateIslandBlueprint(seed);
 
     this.group = new THREE.Group();
     this.group.name = `island-${islandId}`;
@@ -47,19 +76,25 @@ export class IslandMeshGroup {
 
     const { cliffGeometry, capGeometry } = buildMergedIslandTerrainGeometries(this.blueprint);
 
-    this.cliffMaterial = new THREE.MeshStandardMaterial({
-      vertexColors: true,
-      roughness: 0.9,
-      metalness: 0.04,
-      flatShading: true,
-    });
-
-    this.capMaterial = new THREE.MeshStandardMaterial({
-      vertexColors: true,
-      roughness: 0.78,
-      metalness: 0.02,
-      flatShading: true,
-    });
+    if (sharedMaterials) {
+      this.cliffMaterial = sharedMaterials.cliffMaterial;
+      this.capMaterial = sharedMaterials.capMaterial;
+      this.ownsTerrainMaterials = false;
+    } else {
+      this.cliffMaterial = new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        roughness: 0.9,
+        metalness: 0.04,
+        flatShading: true,
+      });
+      this.capMaterial = new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        roughness: 0.78,
+        metalness: 0.02,
+        flatShading: true,
+      });
+      this.ownsTerrainMaterials = true;
+    }
 
     this.cliffMesh = new THREE.Mesh(cliffGeometry, this.cliffMaterial);
     this.cliffMesh.castShadow = true;
@@ -71,8 +106,14 @@ export class IslandMeshGroup {
 
     this.group.add(this.cliffMesh, this.capMesh);
 
-    // Subtle warm island hearth light that blooms gently in nocturnal/rain moods
-    this.harborLight = new THREE.PointLight(0xffb469, 0.6, 18, 1.6);
+    // Warm island hearth light tailored to biome (extra-cozy hearth contrast in fjord!)
+    this.lightStyle = getBiomeHarborLightStyle(seed.biome);
+    this.harborLight = new THREE.PointLight(
+      this.lightStyle.color,
+      this.lightStyle.dayBase + 0.35,
+      this.lightStyle.distance,
+      1.55
+    );
     this.harborLight.position.set(0, 3.6, 0);
     this.group.add(this.harborLight);
 
@@ -85,13 +126,16 @@ export class IslandMeshGroup {
     this.group.position.set(worldX, 0, worldZ);
   }
 
-  public rebuildIfSeedChanged(seed: IslandSeed): boolean {
+  public rebuildIfSeedChanged(seed: IslandSeed, cachedBlueprint?: IslandBlueprint): boolean {
     const nextKey = `${seed.seed}:${seed.biome}:${seed.name}`;
     if (nextKey === this.seedKey) {
       return false;
     }
     this.seedKey = nextKey;
-    this.blueprint = generateIslandBlueprint(seed);
+    this.blueprint = cachedBlueprint ?? generateIslandBlueprint(seed);
+    this.lightStyle = getBiomeHarborLightStyle(seed.biome);
+    this.harborLight.color.setHex(this.lightStyle.color);
+    this.harborLight.distance = this.lightStyle.distance;
 
     const { cliffGeometry, capGeometry } = buildMergedIslandTerrainGeometries(this.blueprint);
     this.cliffMesh.geometry.dispose();
@@ -103,10 +147,11 @@ export class IslandMeshGroup {
 
   public setNocturnalGlow(glow: number, elapsedSeconds: number): void {
     const pulse = 0.92 + 0.08 * Math.sin(elapsedSeconds * 2.1 + this.blueprint.seed.seed * 0.01);
-    this.harborLight.intensity = (0.25 + glow * 1.65) * pulse;
+    this.harborLight.intensity = (this.lightStyle.dayBase + glow * this.lightStyle.nightBoost) * pulse;
 
     if (this.badgeSprite) {
-      this.badgeSprite.position.y = 6.3 + Math.sin(elapsedSeconds * 1.4 + this.group.position.x) * 0.14;
+      this.badgeSprite.position.y =
+        6.3 + Math.sin(elapsedSeconds * 1.4 + this.group.position.x) * 0.14;
     }
   }
 
@@ -206,7 +251,9 @@ export class IslandMeshGroup {
     this.disposeBadge();
     this.cliffMesh.geometry.dispose();
     this.capMesh.geometry.dispose();
-    this.cliffMaterial.dispose();
-    this.capMaterial.dispose();
+    if (this.ownsTerrainMaterials) {
+      this.cliffMaterial.dispose();
+      this.capMaterial.dispose();
+    }
   }
 }

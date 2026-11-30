@@ -3,6 +3,7 @@ import {
   createPrng,
   getNeighborWorldCenter,
   type ArchipelagoWorldState,
+  type BiomeId,
   type MoodId,
 } from '@archipelago/schema';
 import type { OceanMoodUniformTarget, OceanSurface } from '../ocean/OceanSurface.ts';
@@ -199,13 +200,13 @@ function buildMoodConfigs(): Record<MoodId, MoodPresetConfig> {
       skyMid: new THREE.Color('#101f42'),
       skyHorizon: new THREE.Color('#1e355e'),
       sunDirection: new THREE.Vector3(-0.52, 0.58, 0.62).normalize(),
-      sunLightColor: new THREE.Color('#92b6f0'),
-      sunLightIntensity: 0.95,
-      hemiSkyColor: new THREE.Color('#35518a'),
-      hemiGroundColor: new THREE.Color('#1c2438'),
-      hemiIntensity: 0.58,
-      rimLightColor: new THREE.Color('#6495ed'),
-      rimLightIntensity: 0.38,
+      sunLightColor: new THREE.Color('#9abcf2'),
+      sunLightIntensity: 1.02,
+      hemiSkyColor: new THREE.Color('#3b5994'),
+      hemiGroundColor: new THREE.Color('#222b42'),
+      hemiIntensity: 0.68,
+      rimLightColor: new THREE.Color('#70a0f5'),
+      rimLightIntensity: 0.44,
       starIntensity: 1.0,
       auroraStrength: 0.0,
       fireflyIntensity: 1.0,
@@ -298,7 +299,11 @@ export class MoodDirector {
 
   private readonly configs: Record<MoodId, MoodPresetConfig>;
   private currentMood: MoodId = 'golden_hour';
+  private currentBiome: BiomeId = 'pine';
   private currentNocturnalGlow = 0.25;
+  private readonly shallowScratch = new THREE.Color();
+  private readonly tropicalDayShallow = new THREE.Color('#2af2da');
+  private readonly tropicalNightShallow = new THREE.Color('#1ed1c4');
 
   private readonly skyMesh: THREE.Mesh;
   private readonly skyMaterial: THREE.ShaderMaterial;
@@ -454,6 +459,7 @@ export class MoodDirector {
   }
 
   public syncIslands(world: ArchipelagoWorldState): void {
+    this.currentBiome = world.homeIsland.seed.biome;
     const nextCenters = [{ x: 0, z: 0 }];
     for (const n of world.neighbors) {
       nextCenters.push(getNeighborWorldCenter(n.dockIndex));
@@ -527,8 +533,22 @@ export class MoodDirector {
       scene.fog.density += (targetDensity - scene.fog.density) * alpha;
     }
 
-    // Sync Ocean palette & glints
-    ocean.applyMoodUniforms(cfg.ocean, alpha);
+    // Sync Ocean palette & glints (with luminous turquoise reef tint on tropical atolls)
+    this.shallowScratch.copy(cfg.ocean.shallowColor);
+    if (this.currentBiome === 'tropical') {
+      const reefTint =
+        this.currentMood === 'starry_night' || this.currentMood === 'aurora'
+          ? this.tropicalNightShallow
+          : this.tropicalDayShallow;
+      this.shallowScratch.lerp(reefTint, 0.38);
+    }
+    ocean.applyMoodUniforms(
+      {
+        ...cfg.ocean,
+        shallowColor: this.shallowScratch,
+      },
+      alpha
+    );
 
     // Update Fireflies
     const ffOpacity =

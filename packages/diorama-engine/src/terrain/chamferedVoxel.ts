@@ -25,10 +25,13 @@ const SQRT3 = Math.sqrt(3);
 const HALF_SQRT3 = SQRT3 * 0.5;
 
 // Precompute pointy-Z unit hexagon vertices (angles: 30°, 90°, 150°, 210°, 270°, 330°)
-const HEX_UNIT_VERTS: readonly [number, number][] = Array.from({ length: 6 }, (_, i) => {
+const HEX_UNIT_X = new Float64Array(6);
+const HEX_UNIT_Z = new Float64Array(6);
+for (let i = 0; i < 6; i++) {
   const rad = ((i * 60 + 30) * Math.PI) / 180;
-  return [Math.cos(rad), Math.sin(rad)] as [number, number];
-});
+  HEX_UNIT_X[i] = Math.cos(rad);
+  HEX_UNIT_Z[i] = Math.sin(rad);
+}
 
 /**
  * Exact 2D Euclidean signed distance to a pointy-Z regular hexagon centered at (0, 0)
@@ -56,7 +59,7 @@ export function pointyHexSignedDistance2D(
   const clampedZ = Math.max(0, Math.min(halfEdge, pz));
   const ex = px - inradius;
   const ez = pz - clampedZ;
-  const dist = Math.hypot(ex, ez);
+  const dist = Math.sqrt(ex * ex + ez * ez);
   return ex > 0 ? dist : -dist;
 }
 
@@ -121,242 +124,248 @@ export function getBiomeTerrainPalette(biome: BiomeId): BiomeTerrainPalette {
   }
 }
 
-interface GeometryAccumulator {
-  positions: number[];
-  normals: number[];
-  colors: number[];
+interface IndexedAccumulator {
+  positions: Float32Array;
+  normals: Float32Array;
+  colors: Float32Array;
+  indices: Uint16Array;
+  vCount: number;
+  iCount: number;
 }
 
-function createAccumulator(): GeometryAccumulator {
-  return { positions: [], normals: [], colors: [] };
+function createIndexedAccumulator(maxVerts: number, maxIndices: number): IndexedAccumulator {
+  return {
+    positions: new Float32Array(Math.max(9, maxVerts * 3)),
+    normals: new Float32Array(Math.max(9, maxVerts * 3)),
+    colors: new Float32Array(Math.max(9, maxVerts * 3)),
+    indices: new Uint16Array(Math.max(9, maxIndices)),
+    vCount: 0,
+    iCount: 0,
+  };
 }
 
-const _vA = new THREE.Vector3();
-const _vB = new THREE.Vector3();
-const _vC = new THREE.Vector3();
-const _e1 = new THREE.Vector3();
-const _e2 = new THREE.Vector3();
-const _faceNormal = new THREE.Vector3();
+interface RgbColor {
+  r: number;
+  g: number;
+  b: number;
+}
 
-function pushTriangle(
-  acc: GeometryAccumulator,
-  ax: number,
-  ay: number,
-  az: number,
-  bx: number,
-  by: number,
-  bz: number,
-  cx: number,
-  cy: number,
-  cz: number,
-  cA: THREE.Color,
-  cB: THREE.Color,
-  cC: THREE.Color
+function setShadedRgb(out: RgbColor, src: THREE.Color, lightDelta: number): void {
+  const factor = 1 + lightDelta * 1.85;
+  out.r = Math.min(1, Math.max(0, src.r * factor));
+  out.g = Math.min(1, Math.max(0, src.g * factor));
+  out.b = Math.min(1, Math.max(0, src.b * factor));
+}
+
+function setScaledRgb(out: RgbColor, src: RgbColor | THREE.Color, scale: number): void {
+  out.r = Math.min(1, Math.max(0, src.r * scale));
+  out.g = Math.min(1, Math.max(0, src.g * scale));
+  out.b = Math.min(1, Math.max(0, src.b * scale));
+}
+
+function setLerpRgb(
+  out: RgbColor,
+  a: RgbColor | THREE.Color,
+  b: RgbColor | THREE.Color,
+  t: number
 ): void {
-  _vA.set(ax, ay, az);
-  _vB.set(bx, by, bz);
-  _vC.set(cx, cy, cz);
-  _e1.subVectors(_vB, _vA);
-  _e2.subVectors(_vC, _vA);
-  _faceNormal.crossVectors(_e1, _e2);
-  const len = _faceNormal.length();
-  if (len > 1e-8) {
-    _faceNormal.divideScalar(len);
-  } else {
-    _faceNormal.set(0, 1, 0);
-  }
-
-  acc.positions.push(ax, ay, az, bx, by, bz, cx, cy, cz);
-  acc.normals.push(
-    _faceNormal.x,
-    _faceNormal.y,
-    _faceNormal.z,
-    _faceNormal.x,
-    _faceNormal.y,
-    _faceNormal.z,
-    _faceNormal.x,
-    _faceNormal.y,
-    _faceNormal.z
-  );
-  acc.colors.push(cA.r, cA.g, cA.b, cB.r, cB.g, cB.b, cC.r, cC.g, cC.b);
+  const inv = 1 - t;
+  out.r = a.r * inv + b.r * t;
+  out.g = a.g * inv + b.g * t;
+  out.b = a.b * inv + b.b * t;
 }
 
-/**
- * Connects two 6-vertex hex rings (`lower` -> `upper`) with outward-facing quads.
- * Remember: HEX_UNIT_VERTS has angles increasing counter-clockwise in XZ (+X to +Z),
- * which when viewed from +Y is clockwise! To obtain outward-facing normals around +Y,
- * we wind (i, next, upperNext) -> e1 = next - curr, e2 = up - curr:
- * Let's verify: at i=0 (30°) to i=1 (90°), e1 = (-, 0, +), e2 = (0, +, 0),
- * e1 x e2 = (- * 0 - + * +, 0, - * + - 0) = (-, 0, -)... inward!
- * Reversing order (curr, upperCurr, upperNext) and (curr, upperNext, next):
- * e1 = (0, +, 0), e2 = (-, +, +), e1 x e2 = (+ * + - 0, 0, 0 - + * -) = (+, 0, +) OUTWARD!
- */
-function appendHexRingBand(
-  acc: GeometryAccumulator,
-  cx: number,
-  cz: number,
-  y0: number,
-  r0: number,
-  c0: THREE.Color,
-  y1: number,
-  r1: number,
-  c1: THREE.Color,
-  jitterSeed = 0
-): void {
+const _wobbleUx = new Float64Array(6);
+const _wobbleUz = new Float64Array(6);
+
+function prepareWobbledHexBasis(jitterSeed: number): void {
   for (let i = 0; i < 6; i++) {
-    const next = (i + 1) % 6;
-    const [ux0, uz0] = HEX_UNIT_VERTS[i];
-    const [ux1, uz1] = HEX_UNIT_VERTS[next];
-
-    const wobble0 = jitterSeed !== 0 ? 1 + Math.sin(jitterSeed + i * 2.1) * 0.018 : 1;
-    const wobble1 = jitterSeed !== 0 ? 1 + Math.sin(jitterSeed + next * 2.1) * 0.018 : 1;
-
-    const ax = cx + ux0 * r0 * wobble0;
-    const az = cz + uz0 * r0 * wobble0;
-    const bx = cx + ux1 * r0 * wobble1;
-    const bz = cz + uz1 * r0 * wobble1;
-
-    const dx = cx + ux0 * r1 * wobble0;
-    const dz = cz + uz0 * r1 * wobble0;
-    const ex = cx + ux1 * r1 * wobble1;
-    const ez = cz + uz1 * r1 * wobble1;
-
-    pushTriangle(acc, ax, y0, az, dx, y1, dz, ex, y1, ez, c0, c1, c1);
-    pushTriangle(acc, ax, y0, az, ex, y1, ez, bx, y0, bz, c0, c1, c0);
+    const w = jitterSeed !== 0 ? 1 + Math.sin(jitterSeed + i * 2.1) * 0.018 : 1;
+    _wobbleUx[i] = HEX_UNIT_X[i] * w;
+    _wobbleUz[i] = HEX_UNIT_Z[i] * w;
   }
 }
 
 /**
- * Appends an upward-facing hex cap fan at center `(cx, centerY, cz)` with rim at `(rimY, rimRadius)`.
- * Winding `(center, rim[next], rim[i])`:
- * From i=0 (30°) to next=1 (90°): e1 = rim[1] - center = (0, 0, R), e2 = rim[0] - center = (r, 0, R/2),
- * e1 x e2 = (0, R*r - 0, 0) = (0, +R*r, 0) -> UPWARD (+Y)!
+ * Emits a 6-vertex hex ring at `(cx, y, cz)` with radius `r` and returns its base vertex index.
  */
-function appendHexTopFan(
-  acc: GeometryAccumulator,
+function pushHexRingVertices(
+  acc: IndexedAccumulator,
   cx: number,
   cz: number,
-  rimY: number,
-  rimRadius: number,
-  rimColor: THREE.Color,
+  y: number,
+  r: number,
+  color: RgbColor,
+  nyBias = 0.25
+): number {
+  const startV = acc.vCount;
+  const pos = acc.positions;
+  const nrm = acc.normals;
+  const col = acc.colors;
+  const nHoriz = Math.sqrt(Math.max(0, 1 - nyBias * nyBias));
+
+  for (let i = 0; i < 6; i++) {
+    const o = (startV + i) * 3;
+    pos[o] = cx + _wobbleUx[i] * r;
+    pos[o + 1] = y;
+    pos[o + 2] = cz + _wobbleUz[i] * r;
+
+    nrm[o] = HEX_UNIT_X[i] * nHoriz;
+    nrm[o + 1] = nyBias;
+    nrm[o + 2] = HEX_UNIT_Z[i] * nHoriz;
+
+    col[o] = color.r;
+    col[o + 1] = color.g;
+    col[o + 2] = color.b;
+  }
+
+  acc.vCount = startV + 6;
+  return startV;
+}
+
+/**
+ * Connects two 6-vertex hex rings (`ring0` -> `ring1`) with 12 outward-facing indexed triangles.
+ */
+function stitchHexRings(acc: IndexedAccumulator, ring0: number, ring1: number): void {
+  const idx = acc.indices;
+  let ic = acc.iCount;
+  for (let i = 0; i < 6; i++) {
+    const next = i === 5 ? 0 : i + 1;
+    const a = ring0 + i;
+    const b = ring0 + next;
+    const d = ring1 + i;
+    const e = ring1 + next;
+
+    idx[ic] = a;
+    idx[ic + 1] = d;
+    idx[ic + 2] = e;
+    idx[ic + 3] = a;
+    idx[ic + 4] = e;
+    idx[ic + 5] = b;
+    ic += 6;
+  }
+  acc.iCount = ic;
+}
+
+/**
+ * Caps a 6-vertex rim ring with 1 center crown vertex and 6 upward-facing indexed triangles.
+ */
+function capHexRingWithCenter(
+  acc: IndexedAccumulator,
+  rimRing: number,
+  cx: number,
   centerY: number,
-  centerColor: THREE.Color,
-  jitterSeed = 0
+  cz: number,
+  centerColor: RgbColor
 ): void {
+  const centerV = acc.vCount;
+  const o = centerV * 3;
+  acc.positions[o] = cx;
+  acc.positions[o + 1] = centerY;
+  acc.positions[o + 2] = cz;
+  acc.normals[o] = 0;
+  acc.normals[o + 1] = 1;
+  acc.normals[o + 2] = 0;
+  acc.colors[o] = centerColor.r;
+  acc.colors[o + 1] = centerColor.g;
+  acc.colors[o + 2] = centerColor.b;
+  acc.vCount = centerV + 1;
+
+  const idx = acc.indices;
+  let ic = acc.iCount;
   for (let i = 0; i < 6; i++) {
-    const next = (i + 1) % 6;
-    const [ux0, uz0] = HEX_UNIT_VERTS[i];
-    const [ux1, uz1] = HEX_UNIT_VERTS[next];
-
-    const wobble0 = jitterSeed !== 0 ? 1 + Math.sin(jitterSeed + i * 2.1) * 0.018 : 1;
-    const wobble1 = jitterSeed !== 0 ? 1 + Math.sin(jitterSeed + next * 2.1) * 0.018 : 1;
-
-    const rx0 = cx + ux0 * rimRadius * wobble0;
-    const rz0 = cz + uz0 * rimRadius * wobble0;
-    const rx1 = cx + ux1 * rimRadius * wobble1;
-    const rz1 = cz + uz1 * rimRadius * wobble1;
-
-    pushTriangle(
-      acc,
-      cx,
-      centerY,
-      cz,
-      rx1,
-      rimY,
-      rz1,
-      rx0,
-      rimY,
-      rz0,
-      centerColor,
-      rimColor,
-      rimColor
-    );
+    const next = i === 5 ? 0 : i + 1;
+    idx[ic] = centerV;
+    idx[ic + 1] = rimRing + next;
+    idx[ic + 2] = rimRing + i;
+    ic += 3;
   }
+  acc.iCount = ic;
 }
 
-function appendCoastalBoulder(
-  acc: GeometryAccumulator,
+function appendCoastalBoulderIndexed(
+  acc: IndexedAccumulator,
   cx: number,
   cy: number,
   cz: number,
   radius: number,
   height: number,
   rotY: number,
-  baseColor: THREE.Color,
-  topColor: THREE.Color
+  baseColor: RgbColor,
+  topColor: RgbColor
 ): void {
-  const verts: [number, number][] = Array.from({ length: 6 }, (_, i) => {
-    const a = rotY + (i * Math.PI) / 3;
-    const r = radius * (i % 2 === 0 ? 1.0 : 0.84);
-    return [Math.cos(a) * r, Math.sin(a) * r];
-  });
+  const baseRing = acc.vCount;
+  const midRing = baseRing + 6;
+  const pos = acc.positions;
+  const nrm = acc.normals;
+  const col = acc.colors;
 
   const y0 = cy - height * 0.45;
   const y1 = cy + height * 0.35;
   const y2 = cy + height * 0.68;
 
   for (let i = 0; i < 6; i++) {
-    const next = (i + 1) % 6;
-    const [x0, z0] = verts[i];
-    const [x1, z1] = verts[next];
+    const a = rotY + (i * Math.PI) / 3;
+    const ca = Math.cos(a);
+    const sa = Math.sin(a);
+    const r = radius * ((i & 1) === 0 ? 1.0 : 0.84);
+    const x = ca * r;
+    const z = sa * r;
 
-    pushTriangle(
-      acc,
-      cx + x0,
-      y0,
-      cz + z0,
-      cx + x0 * 0.88,
-      y1,
-      cz + z0 * 0.88,
-      cx + x1 * 0.88,
-      y1,
-      cz + z1 * 0.88,
-      baseColor,
-      topColor,
-      topColor
-    );
-    pushTriangle(
-      acc,
-      cx + x0,
-      y0,
-      cz + z0,
-      cx + x1 * 0.88,
-      y1,
-      cz + z1 * 0.88,
-      cx + x1,
-      y0,
-      cz + z1,
-      baseColor,
-      topColor,
-      baseColor
-    );
-    pushTriangle(
-      acc,
-      cx,
-      y2,
-      cz,
-      cx + x1 * 0.88,
-      y1,
-      cz + z1 * 0.88,
-      cx + x0 * 0.88,
-      y1,
-      cz + z0 * 0.88,
-      topColor,
-      topColor,
-      topColor
-    );
+    const o0 = (baseRing + i) * 3;
+    pos[o0] = cx + x;
+    pos[o0 + 1] = y0;
+    pos[o0 + 2] = cz + z;
+    nrm[o0] = ca * 0.92;
+    nrm[o0 + 1] = 0.39;
+    nrm[o0 + 2] = sa * 0.92;
+    col[o0] = baseColor.r;
+    col[o0 + 1] = baseColor.g;
+    col[o0 + 2] = baseColor.b;
+
+    const o1 = (midRing + i) * 3;
+    pos[o1] = cx + x * 0.88;
+    pos[o1 + 1] = y1;
+    pos[o1 + 2] = cz + z * 0.88;
+    nrm[o1] = ca * 0.7;
+    nrm[o1 + 1] = 0.71;
+    nrm[o1 + 2] = sa * 0.7;
+    col[o1] = topColor.r;
+    col[o1 + 1] = topColor.g;
+    col[o1 + 2] = topColor.b;
   }
+
+  acc.vCount = baseRing + 12;
+  stitchHexRings(acc, baseRing, midRing);
+  capHexRingWithCenter(acc, midRing, cx, y2, cz, topColor);
 }
 
-function toBufferGeometry(acc: GeometryAccumulator, smoothNormals = false): THREE.BufferGeometry {
+interface RawIndexedBuffers {
+  cliffPos: Float32Array;
+  cliffNrm: Float32Array;
+  cliffCol: Float32Array;
+  cliffIdx: Uint16Array;
+  capPos: Float32Array;
+  capNrm: Float32Array;
+  capCol: Float32Array;
+  capIdx: Uint16Array;
+}
+
+const TERRAIN_RAW_CACHE_MAX = 48;
+const terrainRawBufferCache = new Map<string, RawIndexedBuffers>();
+
+function makeIndexedTerrainGeom(
+  pos: Float32Array,
+  nrm: Float32Array,
+  col: Float32Array,
+  idx: Uint16Array
+): THREE.BufferGeometry {
   const geom = new THREE.BufferGeometry();
-  geom.setAttribute('position', new THREE.Float32BufferAttribute(acc.positions, 3));
-  geom.setAttribute('normal', new THREE.Float32BufferAttribute(acc.normals, 3));
-  geom.setAttribute('color', new THREE.Float32BufferAttribute(acc.colors, 3));
-  if (smoothNormals) {
-    geom.computeVertexNormals();
-  }
-  geom.computeBoundingSphere();
+  geom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geom.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
+  geom.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  geom.setIndex(new THREE.BufferAttribute(idx, 1));
+  geom.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 1.2, 0), 15.0);
   return geom;
 }
 
@@ -366,133 +375,126 @@ export interface MergedIslandGeometries {
 }
 
 /**
- * Builds merged, vertex-colored chamfered hex cliff & overhanging turf/sand/snow cap geometries
- * for an entire IslandBlueprint in just 2 draw calls.
+ * Builds merged, indexed, vertex-colored chamfered hex cliff & overhanging turf/sand/snow cap geometries
+ * for an entire IslandBlueprint in just 2 draw calls (< 55 KB per buffer, V8 nursery-friendly!).
  */
 export function buildMergedIslandTerrainGeometries(
   blueprint: IslandBlueprint
 ): MergedIslandGeometries {
+  const cacheKey = `${blueprint.seed.seed >>> 0}:${blueprint.seed.biome}`;
+  const cachedRaw = terrainRawBufferCache.get(cacheKey);
+  if (cachedRaw) {
+    return {
+      cliffGeometry: makeIndexedTerrainGeom(
+        cachedRaw.cliffPos,
+        cachedRaw.cliffNrm,
+        cachedRaw.cliffCol,
+        cachedRaw.cliffIdx
+      ),
+      capGeometry: makeIndexedTerrainGeom(
+        cachedRaw.capPos,
+        cachedRaw.capNrm,
+        cachedRaw.capCol,
+        cachedRaw.capIdx
+      ),
+    };
+  }
+
   const palette = getBiomeTerrainPalette(blueprint.seed.biome);
   const rng = createPrng((blueprint.seed.seed ^ 0x9e3779b9) >>> 0);
 
-  const cliffAcc = createAccumulator();
-  const capAcc = createAccumulator();
+  const cellCount = blueprint.cells.length;
+  // Indexed ring stacks keep vertex buffers compact (< 64 KB -> zero OS VirtualAlloc stalls!)
+  const maxCliffVerts = Math.max(24, cellCount * 42);
+  const maxCliffIndices = Math.max(36, cellCount * 234);
+  const maxCapVerts = Math.max(25, cellCount * 25);
+  const maxCapIndices = Math.max(36, cellCount * 126);
 
-  const cBottom = new THREE.Color();
-  const cWaterline = new THREE.Color();
-  const cMidCliff = new THREE.Color();
-  const cUpperCliff = new THREE.Color();
-  const cUndercut = new THREE.Color();
+  const cliffAcc = createIndexedAccumulator(maxCliffVerts, maxCliffIndices);
+  const capAcc = createIndexedAccumulator(maxCapVerts, maxCapIndices);
 
-  const cCapUnder = new THREE.Color();
-  const cCapRimLow = new THREE.Color();
-  const cCapRimHigh = new THREE.Color();
-  const cCapBevel = new THREE.Color();
-  const cCapTop = new THREE.Color();
+  const cBottom: RgbColor = { r: 0, g: 0, b: 0 };
+  const cWaterline: RgbColor = { r: 0, g: 0, b: 0 };
+  const cMidCliff: RgbColor = { r: 0, g: 0, b: 0 };
+  const cUpperCliff: RgbColor = { r: 0, g: 0, b: 0 };
+  const cUndercut: RgbColor = { r: 0, g: 0, b: 0 };
+  setScaledRgb(cUndercut, palette.cliffMid, 0.76);
+
+  const cCapUnder: RgbColor = { r: 0, g: 0, b: 0 };
+  const cCapRimLow: RgbColor = { r: 0, g: 0, b: 0 };
+  const cCapRimHigh: RgbColor = { r: 0, g: 0, b: 0 };
+  const cCapBevel: RgbColor = { r: 0, g: 0, b: 0 };
+  const cCapTop: RgbColor = { r: 0, g: 0, b: 0 };
 
   const R = HEX_CELL_RADIUS;
+  const rSeabed = R * 1.07;
+  const rWater = R * 0.985;
+  const rMid = R * 0.975;
+  const rStrata = R * 0.95;
+  const rUpper = R * 0.955;
+  const rNeck = R * 0.9;
+  const rTopBevel = R * 0.85;
 
-  for (const cell of blueprint.cells) {
+  for (let idx = 0; idx < cellCount; idx++) {
+    const cell = blueprint.cells[idx];
     const shadeJitter = (rng() - 0.5) * 0.065;
     const geomJitter = rng() * Math.PI * 2;
+    prepareWobbledHexBasis(geomJitter);
+
     const isBeach = cell.tier === 0;
     const capThickness = isBeach ? 0.16 : 0.23;
     const capBottomY = cell.surfaceY - capThickness;
     const seabedY = -1.45;
-
-    // 1. Chamfered stone/basalt/coral cliff column
-    cBottom.copy(palette.cliffDeep).offsetHSL(0, 0, -0.06 + shadeJitter * 0.4);
-    cWaterline
-      .copy(cell.isCoastline ? palette.wetShoreRock : palette.cliffDeep)
-      .offsetHSL(0, 0, shadeJitter * 0.5);
-    cMidCliff.copy(palette.cliffMid).offsetHSL(0, 0, shadeJitter);
-    cUpperCliff.copy(palette.cliffHigh).offsetHSL(0, 0, shadeJitter);
-    cUndercut.copy(palette.cliffMid).multiplyScalar(0.76); // Cozy AO shadow beneath turf overhang
-
     const waterlineY = Math.min(-0.08, capBottomY - 0.14);
-    appendHexRingBand(
-      cliffAcc,
-      cell.localX,
-      cell.localZ,
-      seabedY,
-      R * 1.07,
-      cBottom,
-      waterlineY,
-      R * 0.985,
+
+    // 1. Indexed chamfered cliff column
+    setShadedRgb(cBottom, palette.cliffDeep, -0.06 + shadeJitter * 0.4);
+    setShadedRgb(
       cWaterline,
-      geomJitter
+      cell.isCoastline ? palette.wetShoreRock : palette.cliffDeep,
+      shadeJitter * 0.5
     );
+    setShadedRgb(cMidCliff, palette.cliffMid, shadeJitter);
+    setShadedRgb(cUpperCliff, palette.cliffHigh, shadeJitter);
+
+    let prevCliffRing: number;
+    if (cell.isCoastline) {
+      const r0 = pushHexRingVertices(cliffAcc, cell.localX, cell.localZ, seabedY, rSeabed, cBottom, 0.1);
+      const r1 = pushHexRingVertices(cliffAcc, cell.localX, cell.localZ, waterlineY, rWater, cWaterline, 0.1);
+      stitchHexRings(cliffAcc, r0, r1);
+      prevCliffRing = r1;
+    } else {
+      prevCliffRing = pushHexRingVertices(cliffAcc, cell.localX, cell.localZ, waterlineY, rWater, cWaterline, 0.1);
+    }
 
     if (cell.tier >= 2 && capBottomY > 0.95) {
       const strataY = capBottomY * 0.52;
-      appendHexRingBand(
-        cliffAcc,
-        cell.localX,
-        cell.localZ,
-        waterlineY,
-        R * 0.985,
-        cWaterline,
-        strataY - 0.05,
-        R * 0.975,
-        cMidCliff,
-        geomJitter
-      );
-      // Crisp horizontal strata bevel
-      appendHexRingBand(
-        cliffAcc,
-        cell.localX,
-        cell.localZ,
-        strataY - 0.05,
-        R * 0.975,
-        cMidCliff,
-        strataY + 0.05,
-        R * 0.95,
-        cUpperCliff,
-        geomJitter
-      );
-      appendHexRingBand(
-        cliffAcc,
-        cell.localX,
-        cell.localZ,
-        strataY + 0.05,
-        R * 0.95,
-        cUpperCliff,
-        capBottomY - 0.05,
-        R * 0.955,
-        cUpperCliff,
-        geomJitter
-      );
+      const r2 = pushHexRingVertices(cliffAcc, cell.localX, cell.localZ, strataY - 0.05, rMid, cMidCliff, 0.15);
+      const r3 = pushHexRingVertices(cliffAcc, cell.localX, cell.localZ, strataY + 0.05, rStrata, cUpperCliff, 0.25);
+      const r4 = pushHexRingVertices(cliffAcc, cell.localX, cell.localZ, capBottomY - 0.05, rUpper, cUpperCliff, 0.15);
+      stitchHexRings(cliffAcc, prevCliffRing, r2);
+      stitchHexRings(cliffAcc, r2, r3);
+      stitchHexRings(cliffAcc, r3, r4);
+      prevCliffRing = r4;
     } else {
-      appendHexRingBand(
-        cliffAcc,
-        cell.localX,
-        cell.localZ,
-        waterlineY,
-        R * 0.985,
-        cWaterline,
-        capBottomY - 0.05,
-        R * 0.955,
-        cUpperCliff,
-        geomJitter
-      );
+      const r4 = pushHexRingVertices(cliffAcc, cell.localX, cell.localZ, capBottomY - 0.05, rUpper, cUpperCliff, 0.15);
+      stitchHexRings(cliffAcc, prevCliffRing, r4);
+      prevCliffRing = r4;
     }
 
-    // Neck tuck into overhanging cap
-    appendHexRingBand(
+    const rNeckRing = pushHexRingVertices(
       cliffAcc,
       cell.localX,
       cell.localZ,
-      capBottomY - 0.05,
-      R * 0.955,
-      cUpperCliff,
       capBottomY + 0.01,
-      R * 0.9,
+      rNeck,
       cUndercut,
-      geomJitter
+      -0.25
     );
+    stitchHexRings(cliffAcc, prevCliffRing, rNeckRing);
 
-    // 2. Overhanging beveled pillow cap (sand / turf / moss / snow)
-    chooseCapColors(
+    // 2. Indexed overhanging beveled pillow cap (25 vertices total per cell!)
+    chooseCapColorsFast(
       cell,
       blueprint.seed.biome,
       palette,
@@ -506,62 +508,21 @@ export function buildMergedIslandTerrainGeometries(
     );
 
     const overhangScale = isBeach ? 1.02 : 1.045;
+    const rOverhang = R * overhangScale;
+    const rOverhangUpper = R * (overhangScale - 0.015);
     const midLowY = capBottomY + capThickness * 0.26;
     const midHighY = capBottomY + capThickness * 0.72;
     const bevelTopY = cell.surfaceY - 0.015;
     const crownY = cell.surfaceY + (isBeach ? 0.018 : 0.03);
 
-    // Undercut lip flare
-    appendHexRingBand(
-      capAcc,
-      cell.localX,
-      cell.localZ,
-      capBottomY,
-      R * 0.9,
-      cCapUnder,
-      midLowY,
-      R * overhangScale,
-      cCapRimLow,
-      geomJitter
-    );
-    // Cushioned vertical rim
-    appendHexRingBand(
-      capAcc,
-      cell.localX,
-      cell.localZ,
-      midLowY,
-      R * overhangScale,
-      cCapRimLow,
-      midHighY,
-      R * (overhangScale - 0.015),
-      cCapRimHigh,
-      geomJitter
-    );
-    // Cozy top chamfer bevel
-    appendHexRingBand(
-      capAcc,
-      cell.localX,
-      cell.localZ,
-      midHighY,
-      R * (overhangScale - 0.015),
-      cCapRimHigh,
-      bevelTopY,
-      R * 0.85,
-      cCapBevel,
-      geomJitter
-    );
-    // Gently crowned hex terrace top
-    appendHexTopFan(
-      capAcc,
-      cell.localX,
-      cell.localZ,
-      bevelTopY,
-      R * 0.85,
-      cCapBevel,
-      crownY,
-      cCapTop,
-      geomJitter
-    );
+    const capR0 = pushHexRingVertices(capAcc, cell.localX, cell.localZ, capBottomY, rNeck, cCapUnder, -0.5);
+    const capR1 = pushHexRingVertices(capAcc, cell.localX, cell.localZ, midLowY, rOverhang, cCapRimLow, 0.1);
+    const capR2 = pushHexRingVertices(capAcc, cell.localX, cell.localZ, midHighY, rOverhangUpper, cCapRimHigh, 0.35);
+    const capR3 = pushHexRingVertices(capAcc, cell.localX, cell.localZ, bevelTopY, rTopBevel, cCapBevel, 0.85);
+    stitchHexRings(capAcc, capR0, capR1);
+    stitchHexRings(capAcc, capR1, capR2);
+    stitchHexRings(capAcc, capR2, capR3);
+    capHexRingWithCenter(capAcc, capR3, cell.localX, crownY, cell.localZ, cCapTop);
 
     // 3. Occasional chamfered coastal boulders along rocky shorelines
     if (cell.isCoastline && rng() < 0.34) {
@@ -571,7 +532,7 @@ export function buildMergedIslandTerrainGeometries(
       const bz = cell.localZ + Math.sin(outAngle) * distOut;
       const bRadius = 0.16 + rng() * 0.17;
       const bHeight = 0.22 + rng() * 0.24;
-      appendCoastalBoulder(
+      appendCoastalBoulderIndexed(
         cliffAcc,
         bx,
         0.04 + rng() * 0.12,
@@ -585,40 +546,68 @@ export function buildMergedIslandTerrainGeometries(
     }
   }
 
+  const cliffVFloats = cliffAcc.vCount * 3;
+  const cliffPos = cliffAcc.positions.subarray(0, cliffVFloats);
+  const cliffNrm = cliffAcc.normals.subarray(0, cliffVFloats);
+  const cliffCol = cliffAcc.colors.subarray(0, cliffVFloats);
+  const cliffIdx = cliffAcc.indices.subarray(0, cliffAcc.iCount);
+
+  const capVFloats = capAcc.vCount * 3;
+  const capPos = capAcc.positions.subarray(0, capVFloats);
+  const capNrm = capAcc.normals.subarray(0, capVFloats);
+  const capCol = capAcc.colors.subarray(0, capVFloats);
+  const capIdx = capAcc.indices.subarray(0, capAcc.iCount);
+
+  if (terrainRawBufferCache.size >= TERRAIN_RAW_CACHE_MAX) {
+    const oldest = terrainRawBufferCache.keys().next().value;
+    if (oldest !== undefined) terrainRawBufferCache.delete(oldest);
+  }
+  terrainRawBufferCache.set(cacheKey, {
+    cliffPos,
+    cliffNrm,
+    cliffCol,
+    cliffIdx,
+    capPos,
+    capNrm,
+    capCol,
+    capIdx,
+  });
+
   return {
-    cliffGeometry: toBufferGeometry(cliffAcc, false),
-    capGeometry: toBufferGeometry(capAcc, false),
+    cliffGeometry: makeIndexedTerrainGeom(cliffPos, cliffNrm, cliffCol, cliffIdx),
+    capGeometry: makeIndexedTerrainGeom(capPos, capNrm, capCol, capIdx),
   };
 }
 
-function chooseCapColors(
+function chooseCapColorsFast(
   cell: TerrainCell,
   biome: BiomeId,
   palette: BiomeTerrainPalette,
   shadeJitter: number,
   rng: () => number,
-  outUnder: THREE.Color,
-  outRimLow: THREE.Color,
-  outRimHigh: THREE.Color,
-  outBevel: THREE.Color,
-  outTop: THREE.Color
+  outUnder: RgbColor,
+  outRimLow: RgbColor,
+  outRimHigh: RgbColor,
+  outBevel: RgbColor,
+  outTop: RgbColor
 ): void {
   if (cell.tier === 0) {
-    outTop.copy(palette.beachSand).offsetHSL(0, 0, shadeJitter * 0.6);
-    outBevel.copy(palette.beachSand).lerp(palette.beachAccent, 0.35);
-    outRimHigh.copy(palette.beachAccent);
-    outRimLow.copy(palette.beachAccent).multiplyScalar(0.88);
-    outUnder.copy(palette.beachAccent).multiplyScalar(0.72);
+    setShadedRgb(outTop, palette.beachSand, shadeJitter * 0.6);
+    setLerpRgb(outBevel, palette.beachSand, palette.beachAccent, 0.35);
+    setScaledRgb(outRimHigh, palette.beachAccent, 1.0);
+    setScaledRgb(outRimLow, palette.beachAccent, 0.88);
+    setScaledRgb(outUnder, palette.beachAccent, 0.72);
     return;
   }
 
   if (biome === 'fjord' && cell.tier >= 3) {
     const snowMix = cell.tier === 4 ? 0.94 : 0.68;
-    outTop.copy(palette.turfHigh).lerp(palette.peakCap, snowMix).offsetHSL(0, 0, shadeJitter * 0.3);
-    outBevel.copy(palette.turfMid).lerp(palette.blossomOrSnowAccent, snowMix * 0.85);
-    outRimHigh.copy(palette.turfMid).lerp(palette.blossomOrSnowAccent, snowMix * 0.6);
-    outRimLow.copy(palette.turfLow).multiplyScalar(0.84);
-    outUnder.copy(palette.cliffMid).multiplyScalar(0.7);
+    setLerpRgb(outTop, palette.turfHigh, palette.peakCap, snowMix);
+    setScaledRgb(outTop, outTop, 1 + shadeJitter * 0.55);
+    setLerpRgb(outBevel, palette.turfMid, palette.blossomOrSnowAccent, snowMix * 0.85);
+    setLerpRgb(outRimHigh, palette.turfMid, palette.blossomOrSnowAccent, snowMix * 0.6);
+    setScaledRgb(outRimLow, palette.turfLow, 0.84);
+    setScaledRgb(outUnder, palette.cliffMid, 0.7);
     return;
   }
 
@@ -631,15 +620,14 @@ function chooseCapColors(
           ? palette.turfHigh
           : palette.peakCap;
 
-  outTop.copy(baseTurf).offsetHSL(shadeJitter * 0.25, 0.02, shadeJitter * 0.75);
+  setShadedRgb(outTop, baseTurf, shadeJitter * 0.75);
 
-  // Subtle fallen sakura petal tint on upper sakura terraces
   if (biome === 'sakura' && cell.tier >= 2 && rng() < 0.28) {
-    outTop.lerp(palette.blossomOrSnowAccent, 0.28);
+    setLerpRgb(outTop, outTop, palette.blossomOrSnowAccent, 0.28);
   }
 
-  outBevel.copy(outTop).offsetHSL(0, 0, 0.035);
-  outRimHigh.copy(baseTurf).multiplyScalar(0.92);
-  outRimLow.copy(baseTurf).multiplyScalar(0.78);
-  outUnder.copy(baseTurf).multiplyScalar(0.58);
+  setScaledRgb(outBevel, outTop, 1.06);
+  setScaledRgb(outRimHigh, baseTurf, 0.92);
+  setScaledRgb(outRimLow, baseTurf, 0.78);
+  setScaledRgb(outUnder, baseTurf, 0.58);
 }

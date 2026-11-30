@@ -4,8 +4,47 @@ import type { BiomeId, PropKind } from '@archipelago/schema';
 export const PIER_TIP_FORWARD_OFFSET = 2.38;
 export const PIER_DECK_LOCAL_Y = 0.24;
 
+interface RawBakedGeomTemplate {
+  positions: Float32Array;
+  normals: Float32Array;
+  index: Uint16Array | Uint32Array | null;
+  groups: { start: number; count: number; materialIndex: number }[];
+}
+
+const GLOBAL_PROP_GEOM_TEMPLATES = new Map<string, RawBakedGeomTemplate>();
+
+function instantiateTemplateGeometry(tpl: RawBakedGeomTemplate): THREE.BufferGeometry {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(tpl.positions, 3));
+  g.setAttribute('normal', new THREE.BufferAttribute(tpl.normals, 3));
+  if (tpl.index) {
+    g.setIndex(new THREE.BufferAttribute(tpl.index, 1));
+  }
+  for (let i = 0; i < tpl.groups.length; i++) {
+    const grp = tpl.groups[i];
+    g.addGroup(grp.start, grp.count, grp.materialIndex);
+  }
+  return g;
+}
+
+function captureTemplateGeometry(g: THREE.BufferGeometry): RawBakedGeomTemplate {
+  const pos = g.getAttribute('position') as THREE.BufferAttribute;
+  const nrm = g.getAttribute('normal') as THREE.BufferAttribute;
+  const idx = g.index;
+  return {
+    positions: pos.array as Float32Array,
+    normals: nrm ? (nrm.array as Float32Array) : new Float32Array(pos.count * 3),
+    index: idx ? (idx.array as Uint16Array | Uint32Array) : null,
+    groups: g.groups.map((grp) => ({
+      start: grp.start,
+      count: grp.count,
+      materialIndex: grp.materialIndex ?? 0,
+    })),
+  };
+}
+
 export interface BuiltPropParts {
-  root: THREE.Group;
+  root: THREE.Object3D;
   windmillRotor?: THREE.Object3D;
   lighthouseBeam?: THREE.Object3D;
   lighthouseBeamMats?: THREE.MeshBasicMaterial[];
@@ -84,12 +123,12 @@ export class PropAssetCache {
 
   public updateNocturnalGlow(nocturnalGlow: number, elapsedSeconds: number): void {
     const flicker = 0.94 + 0.06 * Math.sin(elapsedSeconds * 7.3);
-    this.windowGlowMat.emissiveIntensity = 0.45 + nocturnalGlow * 2.15;
-    this.lanternGlowMat.emissiveIntensity = (0.85 + nocturnalGlow * 2.35) * flicker;
-    this.campfireCoreMat.emissiveIntensity = (1.8 + nocturnalGlow * 1.2) * flicker;
-    this.campfireOuterMat.emissiveIntensity = (1.4 + nocturnalGlow * 1.0) * flicker;
-    this.lighthouseCoreMat.emissiveIntensity = 1.2 + nocturnalGlow * 2.8;
-    this.lighthouseBeamMat.opacity = 0.04 + nocturnalGlow * 0.28;
+    this.windowGlowMat.emissiveIntensity = 0.55 + nocturnalGlow * 2.45;
+    this.lanternGlowMat.emissiveIntensity = (0.95 + nocturnalGlow * 2.55) * flicker;
+    this.campfireCoreMat.emissiveIntensity = (1.9 + nocturnalGlow * 1.35) * flicker;
+    this.campfireOuterMat.emissiveIntensity = (1.5 + nocturnalGlow * 1.15) * flicker;
+    this.lighthouseCoreMat.emissiveIntensity = 1.3 + nocturnalGlow * 2.95;
+    this.lighthouseBeamMat.opacity = 0.05 + nocturnalGlow * 0.3;
   }
 
   public mat(
@@ -114,15 +153,33 @@ export class PropAssetCache {
   public geom(key: string, factory: () => THREE.BufferGeometry): THREE.BufferGeometry {
     const existing = this.geometries.get(key);
     if (existing) return existing;
-    const created = factory();
-    this.geometries.set(key, created);
-    return created;
+
+    let tpl = GLOBAL_PROP_GEOM_TEMPLATES.get(key);
+    if (!tpl) {
+      const built = factory();
+      tpl = captureTemplateGeometry(built);
+      GLOBAL_PROP_GEOM_TEMPLATES.set(key, tpl);
+      this.geometries.set(key, built);
+      return built;
+    }
+
+    const clonedFromArrays = instantiateTemplateGeometry(tpl);
+    this.geometries.set(key, clonedFromArrays);
+    return clonedFromArrays;
   }
 
   public createFlareBeamMaterial(): THREE.MeshBasicMaterial {
     const m = this.lighthouseBeamMat.clone();
     this.basicMaterials.push(m);
     return m;
+  }
+
+  public releaseFlareBeamMaterial(mat: THREE.MeshBasicMaterial): void {
+    const idx = this.basicMaterials.indexOf(mat);
+    if (idx !== -1) {
+      this.basicMaterials.splice(idx, 1);
+    }
+    mat.dispose();
   }
 
   public dispose(): void {
@@ -144,12 +201,133 @@ export class PropAssetCache {
 }
 
 function enableShadows(obj: THREE.Object3D, cast = true, receive = true): void {
-  obj.traverse((child) => {
-    if (child instanceof THREE.Mesh) {
-      child.castShadow = cast;
-      child.receiveShadow = receive;
+  const stack: THREE.Object3D[] = [obj];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if ((cur as THREE.Mesh).isMesh) {
+      cur.castShadow = cast;
+      cur.receiveShadow = receive;
     }
-  });
+    const children = cur.children;
+    for (let i = 0; i < children.length; i++) {
+      stack.push(children[i]);
+    }
+  }
+}
+
+/**
+ * Merges static same-material sub-geometries into a single BufferGeometry (cached once per archetype key)
+ * so 500+ props across 7 islands instantiate in < 10ms with minimal draw calls.
+ */
+function mergeBakedParts(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  let totalVerts = 0;
+  let totalIndices = 0;
+  let allIndexed = true;
+
+  for (let i = 0; i < parts.length; i++) {
+    const g = parts[i];
+    const pos = g.getAttribute('position');
+    totalVerts += pos.count;
+    if (g.index) {
+      totalIndices += g.index.count;
+    } else {
+      allIndexed = false;
+    }
+  }
+
+  const positions = new Float32Array(totalVerts * 3);
+  const normals = new Float32Array(totalVerts * 3);
+  const indices = allIndexed ? new Uint16Array(totalIndices) : null;
+
+  let vOffset = 0;
+  let iOffset = 0;
+
+  for (let i = 0; i < parts.length; i++) {
+    const g = parts[i];
+    const pos = g.getAttribute('position');
+    const nrm = g.getAttribute('normal');
+    const count = pos.count;
+
+    for (let v = 0; v < count; v++) {
+      const dst = (vOffset + v) * 3;
+      positions[dst] = pos.getX(v);
+      positions[dst + 1] = pos.getY(v);
+      positions[dst + 2] = pos.getZ(v);
+      if (nrm) {
+        normals[dst] = nrm.getX(v);
+        normals[dst + 1] = nrm.getY(v);
+        normals[dst + 2] = nrm.getZ(v);
+      } else {
+        normals[dst + 1] = 1;
+      }
+    }
+
+    if (indices && g.index) {
+      const idxArr = g.index;
+      const ic = idxArr.count;
+      for (let k = 0; k < ic; k++) {
+        indices[iOffset + k] = idxArr.getX(k) + vOffset;
+      }
+      iOffset += ic;
+    }
+
+    vOffset += count;
+    g.dispose();
+  }
+
+  const merged = new THREE.BufferGeometry();
+  merged.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  merged.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  if (indices) {
+    merged.setIndex(new THREE.BufferAttribute(indices, 1));
+  }
+  return merged;
+}
+
+/**
+ * Merges static sub-geometries into a single multi-material BufferGeometry with draw groups
+ * so static props instantiate as 1 single THREE.Mesh instead of a Group + N child Meshes!
+ */
+function mergeMultiMaterialParts(subGeoms: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  const nonIndexed = subGeoms.map((g) => (g.index ? g.toNonIndexed() : g));
+  let totalVerts = 0;
+  for (let i = 0; i < nonIndexed.length; i++) {
+    totalVerts += nonIndexed[i].getAttribute('position').count;
+  }
+
+  const positions = new Float32Array(totalVerts * 3);
+  const normals = new Float32Array(totalVerts * 3);
+  const merged = new THREE.BufferGeometry();
+
+  let vOffset = 0;
+  for (let i = 0; i < nonIndexed.length; i++) {
+    const g = nonIndexed[i];
+    const pos = g.getAttribute('position');
+    const nrm = g.getAttribute('normal');
+    const count = pos.count;
+
+    for (let v = 0; v < count; v++) {
+      const dst = (vOffset + v) * 3;
+      positions[dst] = pos.getX(v);
+      positions[dst + 1] = pos.getY(v);
+      positions[dst + 2] = pos.getZ(v);
+      if (nrm) {
+        normals[dst] = nrm.getX(v);
+        normals[dst + 1] = nrm.getY(v);
+        normals[dst + 2] = nrm.getZ(v);
+      } else {
+        normals[dst + 1] = 1;
+      }
+    }
+
+    merged.addGroup(vOffset, count, i);
+    vOffset += count;
+    if (g !== subGeoms[i]) g.dispose();
+  }
+
+  merged.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  merged.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  return merged;
 }
 
 export function buildPropArchetype(
@@ -181,129 +359,137 @@ export function buildPropArchetype(
 }
 
 function buildTreeProp(biome: BiomeId, variant: number, cache: PropAssetCache): BuiltPropParts {
-  const root = new THREE.Group();
   const v = variant % 4;
   const heightScale = 0.88 + v * 0.1;
 
   if (biome === 'sakura') {
-    // Gnarled cherry trunk + puffy pastel blossom clouds
     const trunkMat = cache.mat('#5c3d36', 0.9);
-    const trunkGeom = cache.geom('sakura-trunk', () => new THREE.CylinderGeometry(0.08, 0.15, 0.78, 6));
-    const trunk = new THREE.Mesh(trunkGeom, trunkMat);
-    trunk.position.y = 0.36;
-    trunk.rotation.z = (v % 2 === 0 ? 1 : -1) * 0.08;
-    root.add(trunk);
-
-    const branchGeom = cache.geom('sakura-branch', () => new THREE.CylinderGeometry(0.04, 0.07, 0.48, 5));
-    const b1 = new THREE.Mesh(branchGeom, trunkMat);
-    b1.position.set(0.14, 0.72, 0.05);
-    b1.rotation.z = -0.52;
-    const b2 = new THREE.Mesh(branchGeom, trunkMat);
-    b2.position.set(-0.13, 0.68, -0.06);
-    b2.rotation.z = 0.48;
-    root.add(b1, b2);
-
     const blossomHexes = ['#f9b8ca', '#f69eb7', '#fcd2df', '#f4a7c0'];
     const crownMat = cache.mat(blossomHexes[v], 0.76);
     const accentMat = cache.mat(blossomHexes[(v + 2) % 4], 0.76);
-    const puffLarge = cache.geom('sakura-puff-lg', () => new THREE.IcosahedronGeometry(0.46, 1));
-    const puffMed = cache.geom('sakura-puff-md', () => new THREE.IcosahedronGeometry(0.34, 1));
 
-    const cMain = new THREE.Mesh(puffLarge, crownMat);
-    cMain.position.set(0, 1.08, 0);
-    cMain.scale.set(1.12, 0.82, 1.08);
+    const sakuraGeom = cache.geom(`sakura-tree-mm-${v}`, () => {
+      const trunk = new THREE.CylinderGeometry(0.08, 0.15, 0.78, 6);
+      trunk.rotateZ((v % 2 === 0 ? 1 : -1) * 0.08);
+      trunk.translate(0, 0.36, 0);
 
-    const cLeft = new THREE.Mesh(puffMed, accentMat);
-    cLeft.position.set(-0.28, 0.93, 0.12);
-    cLeft.scale.set(1.05, 0.8, 1.0);
+      const b1 = new THREE.CylinderGeometry(0.04, 0.07, 0.48, 5);
+      b1.rotateZ(-0.52);
+      b1.translate(0.14, 0.72, 0.05);
 
-    const cRight = new THREE.Mesh(puffMed, accentMat);
-    cRight.position.set(0.3, 0.96, -0.1);
-    cRight.scale.set(1.0, 0.78, 1.05);
+      const b2 = new THREE.CylinderGeometry(0.04, 0.07, 0.48, 5);
+      b2.rotateZ(0.48);
+      b2.translate(-0.13, 0.68, -0.06);
+      const wood = mergeBakedParts([trunk, b1, b2]);
 
-    const cTop = new THREE.Mesh(puffMed, crownMat);
-    cTop.position.set(0.04, 1.32, 0.04);
-    cTop.scale.set(0.85, 0.72, 0.85);
+      const cMain = new THREE.IcosahedronGeometry(0.46, 1);
+      cMain.scale(1.12, 0.82, 1.08);
+      cMain.translate(0, 1.08, 0);
 
-    root.add(cMain, cLeft, cRight, cTop);
-    root.scale.setScalar(heightScale);
-    enableShadows(root);
-    return { root };
+      const cTop = new THREE.IcosahedronGeometry(0.34, 1);
+      cTop.scale(0.85, 0.72, 0.85);
+      cTop.translate(0.04, 1.32, 0.04);
+      const mainCrown = mergeBakedParts([cMain, cTop]);
+
+      const cLeft = new THREE.IcosahedronGeometry(0.34, 1);
+      cLeft.scale(1.05, 0.8, 1.0);
+      cLeft.translate(-0.28, 0.93, 0.12);
+
+      const cRight = new THREE.IcosahedronGeometry(0.34, 1);
+      cRight.scale(1.0, 0.78, 1.05);
+      cRight.translate(0.3, 0.96, -0.1);
+      const sideCrown = mergeBakedParts([cLeft, cRight]);
+
+      const mm = mergeMultiMaterialParts([wood, mainCrown, sideCrown]);
+      wood.dispose();
+      mainCrown.dispose();
+      sideCrown.dispose();
+      mm.scale(heightScale, heightScale, heightScale);
+      return mm;
+    });
+
+    const mesh = new THREE.Mesh(sakuraGeom, [trunkMat, crownMat, accentMat]);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    return { root: mesh };
   }
 
   if (biome === 'tropical') {
-    // Gracefully curved segmented coconut palm + arching fronds + coconuts
     const barkMat = cache.mat('#8f6945', 0.88);
-    const segGeom = cache.geom('palm-seg', () => new THREE.CylinderGeometry(0.075, 0.105, 0.34, 6));
-    let curX = 0;
-    let curY = 0.14;
-    let curAngle = 0.08;
-    const leanDir = v % 2 === 0 ? 1 : -1;
-
-    for (let s = 0; s < 5; s++) {
-      const seg = new THREE.Mesh(segGeom, barkMat);
-      seg.position.set(curX, curY, 0);
-      seg.rotation.z = -curAngle * leanDir;
-      seg.scale.setScalar(1 - s * 0.08);
-      root.add(seg);
-      curX += Math.sin(curAngle) * 0.27 * leanDir;
-      curY += Math.cos(curAngle) * 0.27;
-      curAngle += 0.075;
-    }
-
-    const crownGroup = new THREE.Group();
-    crownGroup.position.set(curX, curY + 0.02, 0);
-
     const frondHex = v % 2 === 0 ? '#3eb34f' : '#52c458';
     const frondMat = cache.mat(frondHex, 0.72);
-    const frondGeom = cache.geom('palm-frond', () => {
-      const g = new THREE.BoxGeometry(0.18, 0.04, 0.76);
-      g.translate(0, 0, 0.36);
-      return g;
+    const cocoMat = cache.mat('#543820', 0.75);
+    const leanDir = v % 2 === 0 ? 1 : -1;
+
+    const palmGeom = cache.geom(`palm-tree-mm-${v}`, () => {
+      const segs: THREE.BufferGeometry[] = [];
+      let curX = 0;
+      let curY = 0.14;
+      let curAngle = 0.08;
+      for (let s = 0; s < 5; s++) {
+        const g = new THREE.CylinderGeometry(0.075, 0.105, 0.34, 6);
+        g.scale(1 - s * 0.08, 1 - s * 0.08, 1 - s * 0.08);
+        g.rotateZ(-curAngle * leanDir);
+        g.translate(curX, curY, 0);
+        segs.push(g);
+        curX += Math.sin(curAngle) * 0.27 * leanDir;
+        curY += Math.cos(curAngle) * 0.27;
+        curAngle += 0.075;
+      }
+      const trunk = mergeBakedParts(segs);
+
+      const blades: THREE.BufferGeometry[] = [];
+      const frondCount = 6;
+      for (let f = 0; f < frondCount; f++) {
+        const yaw = (f * Math.PI * 2) / frondCount + v * 0.3;
+        const b1 = new THREE.BoxGeometry(0.18, 0.04, 0.76);
+        b1.translate(0, 0, 0.36);
+        b1.rotateX(0.28);
+        b1.rotateY(yaw);
+        b1.translate(curX, curY + 0.02, 0);
+        blades.push(b1);
+
+        const b2 = new THREE.BoxGeometry(0.18, 0.04, 0.76);
+        b2.translate(0, 0, 0.36);
+        b2.scale(0.75, 0.8, 0.68);
+        b2.rotateX(0.68);
+        b2.translate(0, -0.05, 0.46);
+        b2.rotateY(yaw);
+        b2.translate(curX, curY + 0.02, 0);
+        blades.push(b2);
+      }
+      const fronds = mergeBakedParts(blades);
+
+      const cocosList: THREE.BufferGeometry[] = [];
+      for (let c = 0; c < 3; c++) {
+        const a = (c * Math.PI * 2) / 3;
+        const g = new THREE.IcosahedronGeometry(0.075, 0);
+        g.translate(curX + Math.cos(a) * 0.09, curY - 0.04, Math.sin(a) * 0.09);
+        cocosList.push(g);
+      }
+      const cocos = mergeBakedParts(cocosList);
+
+      const mm = mergeMultiMaterialParts([trunk, fronds, cocos]);
+      trunk.dispose();
+      fronds.dispose();
+      cocos.dispose();
+      mm.scale(heightScale, heightScale, heightScale);
+      return mm;
     });
 
-    const frondCount = 6;
-    for (let f = 0; f < frondCount; f++) {
-      const holder = new THREE.Group();
-      holder.rotation.y = (f * Math.PI * 2) / frondCount + v * 0.3;
-      const blade1 = new THREE.Mesh(frondGeom, frondMat);
-      blade1.rotation.x = 0.28;
-      const blade2 = new THREE.Mesh(frondGeom, frondMat);
-      blade2.position.set(0, -0.05, 0.46);
-      blade2.rotation.x = 0.68;
-      blade2.scale.set(0.75, 0.8, 0.68);
-      holder.add(blade1, blade2);
-      crownGroup.add(holder);
-    }
-
-    const cocoMat = cache.mat('#543820', 0.75);
-    const cocoGeom = cache.geom('palm-coconut', () => new THREE.IcosahedronGeometry(0.075, 0));
-    for (let c = 0; c < 3; c++) {
-      const a = (c * Math.PI * 2) / 3;
-      const coco = new THREE.Mesh(cocoGeom, cocoMat);
-      coco.position.set(Math.cos(a) * 0.09, -0.06, Math.sin(a) * 0.09);
-      crownGroup.add(coco);
-    }
-
-    root.add(crownGroup);
-    root.scale.setScalar(heightScale);
-    enableShadows(root);
-    return { root };
+    const mesh = new THREE.Mesh(palmGeom, [barkMat, frondMat, cocoMat]);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    return { root: mesh };
   }
 
   // Pine & Fjord tiered conical conifers (with cozy snow caps in fjord!)
   const trunkMat = cache.mat(biome === 'fjord' ? '#4a3529' : '#694732', 0.9);
-  const trunkGeom = cache.geom('conifer-trunk', () => new THREE.CylinderGeometry(0.08, 0.14, 0.56, 6));
-  const trunk = new THREE.Mesh(trunkGeom, trunkMat);
-  trunk.position.y = 0.26;
-  root.add(trunk);
-
   const pineGreens =
     biome === 'fjord'
       ? ['#2d5e52', '#265248', '#35695b', '#2b584d']
       : ['#2f7a44', '#3c8c4a', '#286c3d', '#479850'];
   const foliageMat = cache.mat(pineGreens[v], 0.8);
-  const snowMat = biome === 'fjord' ? cache.mat('#edf4fa', 0.65) : null;
 
   const tiers = [
     { y: 0.68, r: 0.52, h: 0.58 },
@@ -311,37 +497,75 @@ function buildTreeProp(biome: BiomeId, variant: number, cache: PropAssetCache): 
     { y: 1.39, r: 0.29, h: 0.46 },
   ];
 
-  tiers.forEach((t, idx) => {
-    const coneGeom = cache.geom(`conifer-cone-${idx}`, () => new THREE.ConeGeometry(t.r, t.h, 7));
-    const cone = new THREE.Mesh(coneGeom, foliageMat);
-    cone.position.y = t.y;
-    cone.rotation.y = idx * 0.45 + v * 0.2;
-    if (idx === 2) {
-      cone.rotation.z = (v % 2 === 0 ? 1 : -1) * 0.06;
-    }
-    root.add(cone);
+  if (biome === 'fjord') {
+    const snowMat = cache.mat('#edf4fa', 0.65);
+    const fjordGeom = cache.geom(`conifer-fjord-mm-${v}`, () => {
+      const trunk = new THREE.CylinderGeometry(0.08, 0.14, 0.56, 6);
+      trunk.translate(0, 0.26, 0);
 
-    if (snowMat) {
-      const snowGeom = cache.geom(`conifer-snow-${idx}`, () =>
-        new THREE.ConeGeometry(t.r * 0.66, t.h * 0.45, 7)
+      const cones = mergeBakedParts(
+        tiers.map((t, idx) => {
+          const g = new THREE.ConeGeometry(t.r, t.h, 7);
+          if (idx === 2) g.rotateZ((v % 2 === 0 ? 1 : -1) * 0.06);
+          g.rotateY(idx * 0.45 + v * 0.2);
+          g.translate(0, t.y, 0);
+          return g;
+        })
       );
-      const snowCap = new THREE.Mesh(snowGeom, snowMat);
-      snowCap.position.y = t.y + t.h * 0.28;
-      snowCap.rotation.y = cone.rotation.y;
-      snowCap.rotation.z = cone.rotation.z;
-      root.add(snowCap);
-    }
+
+      const snow = mergeBakedParts(
+        tiers.map((t, idx) => {
+          const g = new THREE.ConeGeometry(t.r * 0.66, t.h * 0.45, 7);
+          if (idx === 2) g.rotateZ((v % 2 === 0 ? 1 : -1) * 0.06);
+          g.rotateY(idx * 0.45 + v * 0.2);
+          g.translate(0, t.y + t.h * 0.28, 0);
+          return g;
+        })
+      );
+
+      const mm = mergeMultiMaterialParts([trunk, cones, snow]);
+      trunk.dispose();
+      cones.dispose();
+      snow.dispose();
+      mm.scale(heightScale, heightScale, heightScale);
+      return mm;
+    });
+
+    const mesh = new THREE.Mesh(fjordGeom, [trunkMat, foliageMat, snowMat]);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    return { root: mesh };
+  }
+
+  const pineGeom = cache.geom(`conifer-pine-mm-${v}`, () => {
+    const trunk = new THREE.CylinderGeometry(0.08, 0.14, 0.56, 6);
+    trunk.translate(0, 0.26, 0);
+
+    const cones = mergeBakedParts(
+      tiers.map((t, idx) => {
+        const g = new THREE.ConeGeometry(t.r, t.h, 7);
+        if (idx === 2) g.rotateZ((v % 2 === 0 ? 1 : -1) * 0.06);
+        g.rotateY(idx * 0.45 + v * 0.2);
+        g.translate(0, t.y, 0);
+        return g;
+      })
+    );
+
+    const mm = mergeMultiMaterialParts([trunk, cones]);
+    trunk.dispose();
+    cones.dispose();
+    mm.scale(heightScale, heightScale, heightScale);
+    return mm;
   });
 
-  root.scale.setScalar(heightScale);
-  enableShadows(root);
-  return { root };
+  const mesh = new THREE.Mesh(pineGeom, [trunkMat, foliageMat]);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  return { root: mesh };
 }
 
 function buildShrubFlowerProp(biome: BiomeId, variant: number, cache: PropAssetCache): BuiltPropParts {
-  const root = new THREE.Group();
   const v = variant % 4;
-
   const bushHex =
     biome === 'sakura'
       ? '#569c5b'
@@ -351,20 +575,6 @@ function buildShrubFlowerProp(biome: BiomeId, variant: number, cache: PropAssetC
           ? '#467a67'
           : '#479447';
   const bushMat = cache.mat(bushHex, 0.82);
-  const bushGeom = cache.geom('shrub-puff', () => new THREE.IcosahedronGeometry(0.22, 1));
-
-  const offsets: [number, number, number, number][] = [
-    [0, 0.16, 0, 1.05],
-    [-0.17, 0.13, 0.1, 0.82],
-    [0.18, 0.12, -0.08, 0.78],
-  ];
-
-  for (const [x, y, z, s] of offsets) {
-    const m = new THREE.Mesh(bushGeom, bushMat);
-    m.position.set(x, y, z);
-    m.scale.set(s, s * 0.76, s);
-    root.add(m);
-  }
 
   const flowerPalettes: Record<BiomeId, string[]> = {
     pine: ['#ffd154', '#fff5d6', '#ff8c61', '#a3cef1'],
@@ -373,48 +583,75 @@ function buildShrubFlowerProp(biome: BiomeId, variant: number, cache: PropAssetC
     fjord: ['#c8a2f0', '#e8f1f8', '#90cdf4', '#f6ad55'],
   };
   const petalMat = cache.mat(flowerPalettes[biome][v], 0.55);
-  const petalGeom = cache.geom('flower-bud', () => new THREE.DodecahedronGeometry(0.052, 0));
 
-  for (let i = 0; i < 6; i++) {
-    const a = (i * Math.PI * 2) / 6 + v * 0.4;
-    const r = 0.08 + (i % 2) * 0.13;
-    const bud = new THREE.Mesh(petalGeom, petalMat);
-    bud.position.set(Math.cos(a) * r, 0.25 + (i % 2 === 0 ? 0.04 : -0.02), Math.sin(a) * r);
-    root.add(bud);
-  }
+  const shrubGeom = cache.geom(`shrub-mm-${v}`, () => {
+    const offsets: [number, number, number, number][] = [
+      [0, 0.16, 0, 1.05],
+      [-0.17, 0.13, 0.1, 0.82],
+      [0.18, 0.12, -0.08, 0.78],
+    ];
+    const bush = mergeBakedParts(
+      offsets.map(([x, y, z, s]) => {
+        const g = new THREE.IcosahedronGeometry(0.22, 1);
+        g.scale(s, s * 0.76, s);
+        g.translate(x, y, z);
+        return g;
+      })
+    );
 
-  enableShadows(root);
-  return { root };
+    const budsList: THREE.BufferGeometry[] = [];
+    for (let i = 0; i < 6; i++) {
+      const a = (i * Math.PI * 2) / 6 + v * 0.4;
+      const r = 0.08 + (i % 2) * 0.13;
+      const g = new THREE.DodecahedronGeometry(0.052, 0);
+      g.translate(Math.cos(a) * r, 0.25 + (i % 2 === 0 ? 0.04 : -0.02), Math.sin(a) * r);
+      budsList.push(g);
+    }
+    const buds = mergeBakedParts(budsList);
+
+    const mm = mergeMultiMaterialParts([bush, buds]);
+    bush.dispose();
+    buds.dispose();
+    return mm;
+  });
+
+  const mesh = new THREE.Mesh(shrubGeom, [bushMat, petalMat]);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  return { root: mesh };
 }
 
 function buildLanternProp(biome: BiomeId, _variant: number, cache: PropAssetCache): BuiltPropParts {
-  const root = new THREE.Group();
   const isStone = biome === 'sakura';
   const frameMat = cache.mat(isStone ? '#9e958f' : biome === 'tropical' ? '#a67f4e' : '#573d2c', 0.85);
   const capMat = cache.mat(isStone ? '#7d7570' : '#382a23', 0.8);
 
-  const baseGeom = cache.geom('lantern-base', () => new THREE.CylinderGeometry(0.13, 0.17, 0.12, 6));
-  const postGeom = cache.geom('lantern-post', () => new THREE.CylinderGeometry(0.045, 0.055, 0.62, 6));
-  const coreGeom = cache.geom('lantern-core', () => new THREE.BoxGeometry(0.16, 0.2, 0.16));
-  const roofGeom = cache.geom('lantern-roof', () => new THREE.ConeGeometry(0.19, 0.14, 4));
+  const lanternGeom = cache.geom('lantern-mm', () => {
+    const base = new THREE.CylinderGeometry(0.13, 0.17, 0.12, 6);
+    base.translate(0, 0.06, 0);
+    const post = new THREE.CylinderGeometry(0.045, 0.055, 0.62, 6);
+    post.translate(0, 0.4, 0);
+    const stand = mergeBakedParts([base, post]);
 
-  const base = new THREE.Mesh(baseGeom, frameMat);
-  base.position.y = 0.06;
+    const core = new THREE.BoxGeometry(0.16, 0.2, 0.16);
+    core.rotateY(Math.PI / 4);
+    core.translate(0, 0.78, 0);
 
-  const post = new THREE.Mesh(postGeom, frameMat);
-  post.position.y = 0.4;
+    const roof = new THREE.ConeGeometry(0.19, 0.14, 4);
+    roof.rotateY(Math.PI / 4);
+    roof.translate(0, 0.94, 0);
 
-  const core = new THREE.Mesh(coreGeom, cache.lanternGlowMat);
-  core.position.y = 0.78;
-  core.rotation.y = Math.PI / 4;
+    const mm = mergeMultiMaterialParts([stand, core, roof]);
+    stand.dispose();
+    core.dispose();
+    roof.dispose();
+    return mm;
+  });
 
-  const roof = new THREE.Mesh(roofGeom, capMat);
-  roof.position.y = 0.94;
-  roof.rotation.y = Math.PI / 4;
-
-  root.add(base, post, core, roof);
-  enableShadows(root, true, false);
-  return { root };
+  const mesh = new THREE.Mesh(lanternGeom, [frameMat, cache.lanternGlowMat, capMat]);
+  mesh.castShadow = true;
+  mesh.receiveShadow = false;
+  return { root: mesh };
 }
 
 function buildCampfireProp(_biome: BiomeId, _variant: number, cache: PropAssetCache): BuiltPropParts {
@@ -424,29 +661,42 @@ function buildCampfireProp(_biome: BiomeId, _variant: number, cache: PropAssetCa
   const logMat = cache.mat('#613f29', 0.88);
   const ashMat = cache.mat('#2e2927', 0.95);
 
-  const ashGeom = cache.geom('campfire-ash', () => new THREE.CylinderGeometry(0.34, 0.38, 0.05, 8));
-  const ash = new THREE.Mesh(ashGeom, ashMat);
-  ash.position.y = 0.025;
-  root.add(ash);
+  const ashGeom = cache.geom('campfire-ash', () => {
+    const g = new THREE.CylinderGeometry(0.34, 0.38, 0.05, 8);
+    g.translate(0, 0.025, 0);
+    return g;
+  });
 
-  const stoneGeom = cache.geom('campfire-stone', () => new THREE.DodecahedronGeometry(0.085, 0));
-  for (let i = 0; i < 8; i++) {
-    const a = (i * Math.PI * 2) / 8;
-    const stone = new THREE.Mesh(stoneGeom, stoneMat);
-    stone.position.set(Math.cos(a) * 0.35, 0.06, Math.sin(a) * 0.35);
-    stone.scale.set(1.1, 0.75, 1.0);
-    stone.rotation.y = a;
-    root.add(stone);
-  }
+  const stonesGeom = cache.geom('campfire-stones-merged', () => {
+    const parts: THREE.BufferGeometry[] = [];
+    for (let i = 0; i < 8; i++) {
+      const a = (i * Math.PI * 2) / 8;
+      const g = new THREE.DodecahedronGeometry(0.085, 0);
+      g.scale(1.1, 0.75, 1.0);
+      g.rotateY(a);
+      g.translate(Math.cos(a) * 0.35, 0.06, Math.sin(a) * 0.35);
+      parts.push(g);
+    }
+    return mergeBakedParts(parts);
+  });
 
-  const logGeom = cache.geom('campfire-log', () => new THREE.CylinderGeometry(0.052, 0.058, 0.56, 6));
-  for (let i = 0; i < 4; i++) {
-    const log = new THREE.Mesh(logGeom, logMat);
-    log.position.y = 0.1;
-    log.rotation.z = Math.PI / 2 - 0.22;
-    log.rotation.y = (i * Math.PI) / 2 + 0.35;
-    root.add(log);
-  }
+  const logsGeom = cache.geom('campfire-logs-merged', () => {
+    const parts: THREE.BufferGeometry[] = [];
+    for (let i = 0; i < 4; i++) {
+      const g = new THREE.CylinderGeometry(0.052, 0.058, 0.56, 6);
+      g.rotateZ(Math.PI / 2 - 0.22);
+      g.rotateY((i * Math.PI) / 2 + 0.35);
+      g.translate(0, 0.1, 0);
+      parts.push(g);
+    }
+    return mergeBakedParts(parts);
+  });
+
+  root.add(
+    new THREE.Mesh(ashGeom, ashMat),
+    new THREE.Mesh(stonesGeom, stoneMat),
+    new THREE.Mesh(logsGeom, logMat)
+  );
 
   const flameGroup = new THREE.Group();
   flameGroup.position.y = 0.12;
@@ -471,8 +721,6 @@ function buildCampfireProp(_biome: BiomeId, _variant: number, cache: PropAssetCa
 }
 
 function buildPierProp(biome: BiomeId, _variant: number, cache: PropAssetCache): BuiltPropParts {
-  const root = new THREE.Group();
-
   const deckMat = cache.mat(
     biome === 'tropical' ? '#b58d53' : biome === 'fjord' ? '#6b5344' : '#8a6240',
     0.86
@@ -480,64 +728,66 @@ function buildPierProp(biome: BiomeId, _variant: number, cache: PropAssetCache):
   const pilingMat = cache.mat('#4f3826', 0.92);
   const ropeMat = cache.mat('#d6be96', 0.85);
 
-  const pilingGeom = cache.geom('pier-piling', () => new THREE.CylinderGeometry(0.065, 0.075, 1.68, 6));
-  const pilingZ = [0.2, 0.95, 1.7, 2.38];
-
-  for (const pz of pilingZ) {
-    for (const px of [-0.36, 0.36]) {
-      const post = new THREE.Mesh(pilingGeom, pilingMat);
-      post.position.set(px, -0.52, pz);
-      root.add(post);
+  const pierGeom = cache.geom('pier-mm', () => {
+    const subParts: THREE.BufferGeometry[] = [];
+    const pilingZ = [0.2, 0.95, 1.7, 2.38];
+    for (const pz of pilingZ) {
+      for (const px of [-0.36, 0.36]) {
+        const post = new THREE.CylinderGeometry(0.065, 0.075, 1.68, 6);
+        post.translate(px, -0.52, pz);
+        subParts.push(post);
+      }
     }
-  }
+    for (const bx of [-0.32, 0.32]) {
+      const beam = new THREE.BoxGeometry(0.08, 0.09, 2.68);
+      beam.translate(bx, PIER_DECK_LOCAL_Y - 0.06, 1.2);
+      subParts.push(beam);
+    }
+    const bollard = new THREE.CylinderGeometry(0.06, 0.075, 0.28, 6);
+    bollard.translate(-0.34, PIER_DECK_LOCAL_Y + 0.14, 2.34);
+    subParts.push(bollard);
 
-  // Twin longitudinal stringers
-  const beamGeom = cache.geom('pier-beam', () => new THREE.BoxGeometry(0.08, 0.09, 2.68));
-  for (const bx of [-0.32, 0.32]) {
-    const beam = new THREE.Mesh(beamGeom, pilingMat);
-    beam.position.set(bx, PIER_DECK_LOCAL_Y - 0.06, 1.2);
-    root.add(beam);
-  }
+    const lPost = new THREE.CylinderGeometry(0.038, 0.045, 0.64, 6);
+    lPost.translate(0.35, PIER_DECK_LOCAL_Y + 0.32, 2.34);
+    subParts.push(lPost);
 
-  // Individual weathered cross planks along +Z
-  const plankGeom = cache.geom('pier-plank', () => new THREE.BoxGeometry(0.92, 0.055, 0.23));
-  for (let i = 0; i < 10; i++) {
-    const plank = new THREE.Mesh(plankGeom, deckMat);
-    plank.position.set(0, PIER_DECK_LOCAL_Y, -0.04 + i * 0.27);
-    plank.rotation.y = (i % 2 === 0 ? 1 : -1) * 0.012;
-    root.add(plank);
-  }
+    const lCap = new THREE.ConeGeometry(0.15, 0.11, 4);
+    lCap.rotateY(Math.PI / 4);
+    lCap.translate(0.35, PIER_DECK_LOCAL_Y + 0.81, 2.34);
+    subParts.push(lCap);
+    const substructure = mergeBakedParts(subParts);
 
-  // Mooring bollard + harbor lantern at pier tip
-  const bollardGeom = cache.geom('pier-bollard', () => new THREE.CylinderGeometry(0.06, 0.075, 0.28, 6));
-  const bollard = new THREE.Mesh(bollardGeom, pilingMat);
-  bollard.position.set(-0.34, PIER_DECK_LOCAL_Y + 0.14, 2.34);
+    const plankList: THREE.BufferGeometry[] = [];
+    for (let i = 0; i < 10; i++) {
+      const plank = new THREE.BoxGeometry(0.92, 0.055, 0.23);
+      plank.rotateY((i % 2 === 0 ? 1 : -1) * 0.012);
+      plank.translate(0, PIER_DECK_LOCAL_Y, -0.04 + i * 0.27);
+      plankList.push(plank);
+    }
+    const planks = mergeBakedParts(plankList);
 
-  const ropeRingGeom = cache.geom('pier-rope', () => new THREE.TorusGeometry(0.075, 0.02, 5, 10));
-  const rope = new THREE.Mesh(ropeRingGeom, ropeMat);
-  rope.rotation.x = Math.PI / 2;
-  rope.position.set(-0.34, PIER_DECK_LOCAL_Y + 0.12, 2.34);
+    const rope = new THREE.TorusGeometry(0.075, 0.02, 5, 10);
+    rope.rotateX(Math.PI / 2);
+    rope.translate(-0.34, PIER_DECK_LOCAL_Y + 0.12, 2.34);
 
-  const lanternPostGeom = cache.geom('pier-lpost', () => new THREE.CylinderGeometry(0.038, 0.045, 0.64, 6));
-  const lPost = new THREE.Mesh(lanternPostGeom, pilingMat);
-  lPost.position.set(0.35, PIER_DECK_LOCAL_Y + 0.32, 2.34);
+    const lCore = new THREE.BoxGeometry(0.14, 0.17, 0.14);
+    lCore.translate(0.35, PIER_DECK_LOCAL_Y + 0.68, 2.34);
 
-  const lCoreGeom = cache.geom('pier-lcore', () => new THREE.BoxGeometry(0.14, 0.17, 0.14));
-  const lCore = new THREE.Mesh(lCoreGeom, cache.lanternGlowMat);
-  lCore.position.set(0.35, PIER_DECK_LOCAL_Y + 0.68, 2.34);
+    const mm = mergeMultiMaterialParts([substructure, planks, rope, lCore]);
+    substructure.dispose();
+    planks.dispose();
+    rope.dispose();
+    lCore.dispose();
+    return mm;
+  });
 
-  const lCapGeom = cache.geom('pier-lcap', () => new THREE.ConeGeometry(0.15, 0.11, 4));
-  const lCap = new THREE.Mesh(lCapGeom, pilingMat);
-  lCap.position.set(0.35, PIER_DECK_LOCAL_Y + 0.81, 2.34);
-  lCap.rotation.y = Math.PI / 4;
-
-  root.add(bollard, rope, lPost, lCore, lCap);
-  enableShadows(root);
-  return { root };
+  const mesh = new THREE.Mesh(pierGeom, [pilingMat, deckMat, ropeMat, cache.lanternGlowMat]);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  return { root: mesh };
 }
 
 function buildCottageProp(biome: BiomeId, variant: number, cache: PropAssetCache): BuiltPropParts {
-  const root = new THREE.Group();
   const v = variant % 4;
 
   const wallHex =
@@ -569,96 +819,82 @@ function buildCottageProp(biome: BiomeId, variant: number, cache: PropAssetCache
   const roofMat = cache.mat(roofHex, 0.78);
   const trimMat = cache.mat(trimHex, 0.86);
 
-  // Stone foundation plinth
-  const plinthGeom = cache.geom('cottage-plinth', () => new THREE.BoxGeometry(1.06, 0.18, 0.92));
-  const plinth = new THREE.Mesh(plinthGeom, plinthMat);
-  plinth.position.y = 0.09;
-  root.add(plinth);
+  const cottageGeom = cache.geom('cottage-mm', () => {
+    const plinth = new THREE.BoxGeometry(1.06, 0.18, 0.92);
+    plinth.translate(0, 0.09, 0);
+    const step = new THREE.BoxGeometry(0.3, 0.08, 0.18);
+    step.translate(0, 0.06, 0.5);
+    const chimney = new THREE.BoxGeometry(0.18, 0.52, 0.18);
+    chimney.translate(0.28, 1.18, -0.18);
+    const stone = mergeBakedParts([plinth, step, chimney]);
 
-  // Cozy main walls
-  const bodyGeom = cache.geom('cottage-body', () => new THREE.BoxGeometry(0.94, 0.66, 0.8));
-  const body = new THREE.Mesh(bodyGeom, wallMat);
-  body.position.y = 0.51;
-  root.add(body);
-
-  // Corner timber posts
-  const postGeom = cache.geom('cottage-post', () => new THREE.BoxGeometry(0.07, 0.68, 0.07));
-  for (const px of [-0.45, 0.45]) {
-    for (const pz of [-0.38, 0.38]) {
-      const post = new THREE.Mesh(postGeom, trimMat);
-      post.position.set(px, 0.51, pz);
-      root.add(post);
-    }
-  }
-
-  // Pitched gabled roof built from two angled roof slopes for crisp overhanging eaves
-  const slopeGeom = cache.geom('cottage-roof-slope', () => new THREE.BoxGeometry(1.14, 0.08, 0.66));
-  const leftSlope = new THREE.Mesh(slopeGeom, roofMat);
-  leftSlope.position.set(0, 1.02, -0.23);
-  leftSlope.rotation.x = 0.62;
-
-  const rightSlope = new THREE.Mesh(slopeGeom, roofMat);
-  rightSlope.position.set(0, 1.02, 0.23);
-  rightSlope.rotation.x = -0.62;
-
-  // Gable filler prism
-  const gableGeom = cache.geom('cottage-gable', () => {
+    const body = new THREE.BoxGeometry(0.94, 0.66, 0.8).toNonIndexed();
+    body.translate(0, 0.51, 0);
     const shape = new THREE.Shape();
     shape.moveTo(-0.4, 0);
     shape.lineTo(0.4, 0);
     shape.lineTo(0, 0.36);
     shape.closePath();
-    const g = new THREE.ExtrudeGeometry(shape, { depth: 0.94, bevelEnabled: false });
-    g.rotateY(Math.PI / 2);
-    g.translate(-0.47, 0, 0);
-    return g;
+    const gable = new THREE.ExtrudeGeometry(shape, { depth: 0.94, bevelEnabled: false });
+    gable.rotateY(Math.PI / 2);
+    gable.translate(-0.47, 0.83, 0);
+    const walls = mergeBakedParts([body, gable.index ? gable.toNonIndexed() : gable]);
+
+    const trimParts: THREE.BufferGeometry[] = [];
+    for (const px of [-0.45, 0.45]) {
+      for (const pz of [-0.38, 0.38]) {
+        const post = new THREE.BoxGeometry(0.07, 0.68, 0.07);
+        post.translate(px, 0.51, pz);
+        trimParts.push(post);
+      }
+    }
+    const ridge = new THREE.BoxGeometry(1.16, 0.07, 0.09);
+    ridge.translate(0, 1.21, 0);
+    const door = new THREE.BoxGeometry(0.2, 0.36, 0.05);
+    door.translate(0, 0.36, 0.41);
+    const chimneyRim = new THREE.BoxGeometry(0.23, 0.06, 0.23);
+    chimneyRim.translate(0.28, 1.45, -0.18);
+    trimParts.push(ridge, door, chimneyRim);
+    const trim = mergeBakedParts(trimParts);
+
+    const leftSlope = new THREE.BoxGeometry(1.14, 0.08, 0.66);
+    leftSlope.rotateX(0.62);
+    leftSlope.translate(0, 1.02, -0.23);
+    const rightSlope = new THREE.BoxGeometry(1.14, 0.08, 0.66);
+    rightSlope.rotateX(-0.62);
+    rightSlope.translate(0, 1.02, 0.23);
+    const roof = mergeBakedParts([leftSlope, rightSlope]);
+
+    const wFL = new THREE.BoxGeometry(0.17, 0.18, 0.05);
+    wFL.translate(-0.27, 0.54, 0.4);
+    const wFR = new THREE.BoxGeometry(0.17, 0.18, 0.05);
+    wFR.translate(0.27, 0.54, 0.4);
+    const wSL = new THREE.BoxGeometry(0.05, 0.2, 0.22);
+    wSL.translate(-0.47, 0.55, 0);
+    const wSR = new THREE.BoxGeometry(0.05, 0.2, 0.22);
+    wSR.translate(0.47, 0.55, 0);
+    const windows = mergeBakedParts([wFL, wFR, wSL, wSR]);
+
+    const mm = mergeMultiMaterialParts([stone, walls, trim, roof, windows]);
+    stone.dispose();
+    walls.dispose();
+    trim.dispose();
+    roof.dispose();
+    windows.dispose();
+    return mm;
   });
-  const gable = new THREE.Mesh(gableGeom, wallMat);
-  gable.position.y = 0.83;
 
-  const ridgeGeom = cache.geom('cottage-ridge', () => new THREE.BoxGeometry(1.16, 0.07, 0.09));
-  const ridge = new THREE.Mesh(ridgeGeom, trimMat);
-  ridge.position.y = 1.21;
-
-  root.add(leftSlope, rightSlope, gable, ridge);
-
-  // Front wooden door & porch awning
-  const doorGeom = cache.geom('cottage-door', () => new THREE.BoxGeometry(0.2, 0.36, 0.05));
-  const door = new THREE.Mesh(doorGeom, trimMat);
-  door.position.set(0, 0.36, 0.41);
-
-  const stepGeom = cache.geom('cottage-step', () => new THREE.BoxGeometry(0.3, 0.08, 0.18));
-  const step = new THREE.Mesh(stepGeom, plinthMat);
-  step.position.set(0, 0.06, 0.5);
-  root.add(door, step);
-
-  // Glowing warm hearth windows (front + two sides)
-  const winGeom = cache.geom('cottage-win-front', () => new THREE.BoxGeometry(0.17, 0.18, 0.05));
-  const winFrontL = new THREE.Mesh(winGeom, cache.windowGlowMat);
-  winFrontL.position.set(-0.27, 0.54, 0.4);
-  const winFrontR = new THREE.Mesh(winGeom, cache.windowGlowMat);
-  winFrontR.position.set(0.27, 0.54, 0.4);
-
-  const sideWinGeom = cache.geom('cottage-win-side', () => new THREE.BoxGeometry(0.05, 0.2, 0.22));
-  const winSideL = new THREE.Mesh(sideWinGeom, cache.windowGlowMat);
-  winSideL.position.set(-0.47, 0.55, 0);
-  const winSideR = new THREE.Mesh(sideWinGeom, cache.windowGlowMat);
-  winSideR.position.set(0.47, 0.55, 0);
-  root.add(winFrontL, winFrontR, winSideL, winSideR);
-
-  // Cozy stone chimney on roof
-  const chimneyGeom = cache.geom('cottage-chimney', () => new THREE.BoxGeometry(0.18, 0.52, 0.18));
-  const chimney = new THREE.Mesh(chimneyGeom, plinthMat);
-  chimney.position.set(0.28, 1.18, -0.18);
-
-  const chimneyRimGeom = cache.geom('cottage-chimney-rim', () => new THREE.BoxGeometry(0.23, 0.06, 0.23));
-  const chimneyRim = new THREE.Mesh(chimneyRimGeom, trimMat);
-  chimneyRim.position.set(0.28, 1.45, -0.18);
-  root.add(chimney, chimneyRim);
-
-  enableShadows(root);
+  const mesh = new THREE.Mesh(cottageGeom, [
+    plinthMat,
+    wallMat,
+    trimMat,
+    roofMat,
+    cache.windowGlowMat,
+  ]);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
   return {
-    root,
+    root: mesh,
     chimneyTopLocal: new THREE.Vector3(0.28, 1.52, -0.18),
   };
 }
@@ -672,53 +908,69 @@ function buildWindmillProp(biome: BiomeId, _variant: number, cache: PropAssetCac
   const sailMat = cache.mat('#fff8e8', 0.65);
   const capMat = cache.mat(biome === 'sakura' ? '#485066' : '#8f3f32', 0.78);
 
-  const baseGeom = cache.geom('mill-base', () => new THREE.CylinderGeometry(0.5, 0.58, 0.42, 8));
-  const base = new THREE.Mesh(baseGeom, stoneMat);
-  base.position.y = 0.21;
+  const bodyGeom = cache.geom('mill-body-mm', () => {
+    const base = new THREE.CylinderGeometry(0.5, 0.58, 0.42, 8);
+    base.translate(0, 0.21, 0);
+    const tower = new THREE.CylinderGeometry(0.34, 0.48, 1.28, 8);
+    tower.translate(0, 1.04, 0);
+    const cap = new THREE.ConeGeometry(0.4, 0.44, 8);
+    cap.translate(0, 1.88, 0);
+    const win = new THREE.BoxGeometry(0.16, 0.22, 0.08);
+    win.translate(0, 1.02, 0.4);
+    const mm = mergeMultiMaterialParts([base, tower, cap, win]);
+    base.dispose();
+    tower.dispose();
+    cap.dispose();
+    win.dispose();
+    return mm;
+  });
 
-  const towerGeom = cache.geom('mill-tower', () => new THREE.CylinderGeometry(0.34, 0.48, 1.28, 8));
-  const tower = new THREE.Mesh(towerGeom, towerMat);
-  tower.position.y = 1.04;
+  const bodyMesh = new THREE.Mesh(bodyGeom, [
+    stoneMat,
+    towerMat,
+    capMat,
+    cache.windowGlowMat,
+  ]);
+  bodyMesh.castShadow = true;
+  bodyMesh.receiveShadow = true;
 
-  const capGeom = cache.geom('mill-cap', () => new THREE.ConeGeometry(0.4, 0.44, 8));
-  const cap = new THREE.Mesh(capGeom, capMat);
-  cap.position.y = 1.88;
+  // Continuously spinning 4-blade sail rotor merged into a single multi-material Mesh!
+  const rotorGeom = cache.geom('mill-rotor-mm', () => {
+    const woodParts: THREE.BufferGeometry[] = [];
+    const clothParts: THREE.BufferGeometry[] = [];
 
-  const winGeom = cache.geom('mill-win', () => new THREE.BoxGeometry(0.16, 0.22, 0.08));
-  const win = new THREE.Mesh(winGeom, cache.windowGlowMat);
-  win.position.set(0, 1.02, 0.4);
+    const hub = new THREE.CylinderGeometry(0.08, 0.08, 0.24, 8);
+    hub.rotateX(Math.PI / 2);
+    woodParts.push(hub);
 
-  root.add(base, tower, cap, win);
+    for (let i = 0; i < 4; i++) {
+      const rz = (i * Math.PI) / 2;
+      const spar = new THREE.BoxGeometry(0.045, 0.98, 0.045);
+      spar.translate(0, 0.48, 0);
+      spar.rotateZ(rz);
+      woodParts.push(spar);
 
-  // Continuously spinning 4-blade sail rotor
-  const rotor = new THREE.Group();
+      const cloth = new THREE.BoxGeometry(0.22, 0.72, 0.02);
+      cloth.rotateY(0.16);
+      cloth.translate(0.12, 0.54, 0.02);
+      cloth.rotateZ(rz);
+      clothParts.push(cloth);
+    }
+
+    const woodMerged = mergeBakedParts(woodParts);
+    const clothMerged = mergeBakedParts(clothParts);
+    const mm = mergeMultiMaterialParts([woodMerged, clothMerged]);
+    woodMerged.dispose();
+    clothMerged.dispose();
+    return mm;
+  });
+
+  const rotor = new THREE.Mesh(rotorGeom, [woodMat, sailMat]);
   rotor.position.set(0, 1.56, 0.42);
+  rotor.castShadow = true;
+  rotor.receiveShadow = true;
 
-  const hubGeom = cache.geom('mill-hub', () => new THREE.CylinderGeometry(0.08, 0.08, 0.24, 8));
-  const hub = new THREE.Mesh(hubGeom, woodMat);
-  hub.rotation.x = Math.PI / 2;
-  rotor.add(hub);
-
-  const sparGeom = cache.geom('mill-spar', () => new THREE.BoxGeometry(0.045, 0.98, 0.045));
-  const canvasGeom = cache.geom('mill-canvas', () => new THREE.BoxGeometry(0.22, 0.72, 0.02));
-
-  for (let i = 0; i < 4; i++) {
-    const arm = new THREE.Group();
-    arm.rotation.z = (i * Math.PI) / 2;
-
-    const spar = new THREE.Mesh(sparGeom, woodMat);
-    spar.position.y = 0.48;
-
-    const cloth = new THREE.Mesh(canvasGeom, sailMat);
-    cloth.position.set(0.12, 0.54, 0.02);
-    cloth.rotation.y = 0.16;
-
-    arm.add(spar, cloth);
-    rotor.add(arm);
-  }
-
-  root.add(rotor);
-  enableShadows(root);
+  root.add(bodyMesh, rotor);
   return { root, windmillRotor: rotor };
 }
 
@@ -733,52 +985,50 @@ function buildShrineProp(biome: BiomeId, _variant: number, cache: PropAssetCache
   const darkCapMat = cache.mat('#2c2829', 0.8);
   const brassMat = cache.mat('#eab308', 0.32, 0.68);
 
-  // Two-tier stepped stone dais
-  const step1Geom = cache.geom('shrine-step1', () => new THREE.BoxGeometry(1.04, 0.12, 0.78));
-  const step2Geom = cache.geom('shrine-step2', () => new THREE.BoxGeometry(0.86, 0.1, 0.62));
-  const step1 = new THREE.Mesh(step1Geom, stoneMat);
-  step1.position.y = 0.06;
-  const step2 = new THREE.Mesh(step2Geom, stoneMat);
-  step2.position.y = 0.17;
-  root.add(step1, step2);
+  const toriiGeom = cache.geom('shrine-torii-mm', () => {
+    const step1 = new THREE.BoxGeometry(1.04, 0.12, 0.78);
+    step1.translate(0, 0.06, 0);
+    const step2 = new THREE.BoxGeometry(0.86, 0.1, 0.62);
+    step2.translate(0, 0.17, 0);
+    const stones = mergeBakedParts([step1, step2]);
 
-  // Twin pillars
-  const pillarGeom = cache.geom('shrine-pillar', () => new THREE.CylinderGeometry(0.065, 0.078, 1.12, 8));
-  const leftPillar = new THREE.Mesh(pillarGeom, vermilionMat);
-  leftPillar.position.set(-0.34, 0.76, 0);
-  leftPillar.rotation.z = -0.04;
+    const pL = new THREE.CylinderGeometry(0.065, 0.078, 1.12, 8);
+    pL.rotateZ(-0.04);
+    pL.translate(-0.34, 0.76, 0);
+    const pR = new THREE.CylinderGeometry(0.065, 0.078, 1.12, 8);
+    pR.rotateZ(0.04);
+    pR.translate(0.34, 0.76, 0);
+    const nuki = new THREE.BoxGeometry(0.98, 0.075, 0.09);
+    nuki.translate(0, 1.06, 0);
+    const lintel = new THREE.BoxGeometry(1.18, 0.09, 0.16);
+    lintel.translate(0, 1.28, 0);
+    const vermilion = mergeBakedParts([pL, pR, nuki, lintel]);
 
-  const rightPillar = new THREE.Mesh(pillarGeom, vermilionMat);
-  rightPillar.position.set(0.34, 0.76, 0);
-  rightPillar.rotation.z = 0.04;
+    const cap = new THREE.BoxGeometry(1.26, 0.06, 0.2);
+    cap.translate(0, 1.35, 0);
 
-  // Tie beam (nuki) + curved top lintels (kasagi)
-  const nukiGeom = cache.geom('shrine-nuki', () => new THREE.BoxGeometry(0.98, 0.075, 0.09));
-  const nuki = new THREE.Mesh(nukiGeom, vermilionMat);
-  nuki.position.y = 1.06;
+    const mm = mergeMultiMaterialParts([stones, vermilion, cap]);
+    stones.dispose();
+    vermilion.dispose();
+    cap.dispose();
+    return mm;
+  });
 
-  const lintelGeom = cache.geom('shrine-lintel', () => new THREE.BoxGeometry(1.18, 0.09, 0.16));
-  const lintel = new THREE.Mesh(lintelGeom, vermilionMat);
-  lintel.position.y = 1.28;
+  const toriiMesh = new THREE.Mesh(toriiGeom, [stoneMat, vermilionMat, darkCapMat]);
+  toriiMesh.castShadow = true;
+  toriiMesh.receiveShadow = true;
 
-  const capGeom = cache.geom('shrine-cap', () => new THREE.BoxGeometry(1.26, 0.06, 0.2));
-  const cap = new THREE.Mesh(capGeom, darkCapMat);
-  cap.position.y = 1.35;
-
-  root.add(leftPillar, rightPillar, nuki, lintel, cap);
-
-  // Hanging golden brass bell
-  const bellPivot = new THREE.Group();
-  bellPivot.position.set(0, 1.04, 0);
-
-  const bellGeom = cache.geom('shrine-bell', () => new THREE.CylinderGeometry(0.055, 0.1, 0.18, 8));
+  const bellGeom = cache.geom('shrine-bell-baked', () => {
+    const g = new THREE.CylinderGeometry(0.055, 0.1, 0.18, 8);
+    g.translate(0, -0.12, 0);
+    return g;
+  });
   const bell = new THREE.Mesh(bellGeom, brassMat);
-  bell.position.y = -0.12;
-  bellPivot.add(bell);
-  root.add(bellPivot);
+  bell.position.set(0, 1.04, 0);
+  bell.castShadow = true;
 
-  enableShadows(root);
-  return { root, shrineBell: bellPivot };
+  root.add(toriiMesh, bell);
+  return { root, shrineBell: bell };
 }
 
 function buildLighthouseProp(biome: BiomeId, _variant: number, cache: PropAssetCache): BuiltPropParts {
@@ -792,72 +1042,73 @@ function buildLighthouseProp(biome: BiomeId, _variant: number, cache: PropAssetC
   );
   const ironMat = cache.mat('#272c36', 0.65, 0.35);
 
-  const plinthGeom = cache.geom('lh-plinth', () => new THREE.CylinderGeometry(0.52, 0.6, 0.36, 8));
-  const plinth = new THREE.Mesh(plinthGeom, rockMat);
-  plinth.position.y = 0.18;
-  root.add(plinth);
+  const towerGeom = cache.geom('lh-tower-mm', () => {
+    const plinth = new THREE.CylinderGeometry(0.52, 0.6, 0.36, 8);
+    plinth.translate(0, 0.18, 0);
 
-  // 4 stacked tapered bands alternating crisp white & accent stripe
-  const bandSpecs = [
-    { y: 0.58, rTop: 0.42, rBot: 0.48, h: 0.46, mat: whiteMat },
-    { y: 1.04, rTop: 0.36, rBot: 0.42, h: 0.46, mat: stripeMat },
-    { y: 1.5, rTop: 0.31, rBot: 0.36, h: 0.46, mat: whiteMat },
-    { y: 1.92, rTop: 0.28, rBot: 0.31, h: 0.38, mat: stripeMat },
-  ];
+    const b0 = new THREE.CylinderGeometry(0.42, 0.48, 0.46, 10);
+    b0.translate(0, 0.58, 0);
+    const b2 = new THREE.CylinderGeometry(0.31, 0.36, 0.46, 10);
+    b2.translate(0, 1.5, 0);
+    const whites = mergeBakedParts([b0, b2]);
 
-  bandSpecs.forEach((b, idx) => {
-    const g = cache.geom(`lh-band-${idx}`, () => new THREE.CylinderGeometry(b.rTop, b.rBot, b.h, 10));
-    const m = new THREE.Mesh(g, b.mat);
-    m.position.y = b.y;
-    root.add(m);
+    const b1 = new THREE.CylinderGeometry(0.36, 0.42, 0.46, 10);
+    b1.translate(0, 1.04, 0);
+    const b3 = new THREE.CylinderGeometry(0.28, 0.31, 0.38, 10);
+    b3.translate(0, 1.92, 0);
+    const stripes = mergeBakedParts([b1, b3]);
+
+    const gallery = new THREE.CylinderGeometry(0.36, 0.33, 0.09, 10);
+    gallery.translate(0, 2.15, 0);
+    const dome = new THREE.ConeGeometry(0.28, 0.3, 10);
+    dome.translate(0, 2.64, 0);
+    const irons = mergeBakedParts([gallery, dome]);
+
+    const lantern = new THREE.CylinderGeometry(0.22, 0.22, 0.32, 8);
+    lantern.translate(0, 2.35, 0);
+
+    const mm = mergeMultiMaterialParts([plinth, whites, stripes, irons, lantern]);
+    plinth.dispose();
+    whites.dispose();
+    stripes.dispose();
+    irons.dispose();
+    lantern.dispose();
+    return mm;
   });
 
-  // Gallery deck + glowing lantern room + cupola dome
-  const galleryGeom = cache.geom('lh-gallery', () => new THREE.CylinderGeometry(0.36, 0.33, 0.09, 10));
-  const gallery = new THREE.Mesh(galleryGeom, ironMat);
-  gallery.position.y = 2.15;
+  const towerMesh = new THREE.Mesh(towerGeom, [
+    rockMat,
+    whiteMat,
+    stripeMat,
+    ironMat,
+    cache.lighthouseCoreMat,
+  ]);
+  towerMesh.castShadow = true;
+  towerMesh.receiveShadow = true;
 
-  const lanternGeom = cache.geom('lh-lantern', () => new THREE.CylinderGeometry(0.22, 0.22, 0.32, 8));
-  const lantern = new THREE.Mesh(lanternGeom, cache.lighthouseCoreMat);
-  lantern.position.y = 2.35;
+  const dualBeamGeom = cache.geom('lh-dual-beam', () => {
+    const c1 = new THREE.ConeGeometry(0.95, 5.6, 14, 1, true);
+    c1.translate(0, -2.8, 0);
+    c1.rotateX(-Math.PI / 2 + 0.08);
 
-  const domeGeom = cache.geom('lh-dome', () => new THREE.ConeGeometry(0.28, 0.3, 10));
-  const dome = new THREE.Mesh(domeGeom, ironMat);
-  dome.position.y = 2.64;
+    const c2 = new THREE.ConeGeometry(0.95, 5.6, 14, 1, true);
+    c2.translate(0, -2.8, 0);
+    c2.rotateX(-Math.PI / 2 + 0.08);
+    c2.rotateY(Math.PI);
 
-  root.add(gallery, lantern, dome);
-
-  // Rotating dual volumetric light-cone group
-  const beamGroup = new THREE.Group();
-  beamGroup.position.y = 2.35;
-
-  const coneGeom = cache.geom('lh-beam-cone', () => {
-    const g = new THREE.ConeGeometry(0.95, 5.6, 14, 1, true);
-    // Apex at origin, flare outward along +Z
-    g.translate(0, -2.8, 0);
-    g.rotateX(-Math.PI / 2);
-    return g;
+    return mergeBakedParts([c1, c2]);
   });
 
   const beamMat = cache.createFlareBeamMaterial();
-  const cone1 = new THREE.Mesh(coneGeom, beamMat);
-  cone1.rotation.x = 0.08; // Gentle downward graze toward sea
-  const cone2 = new THREE.Mesh(coneGeom, beamMat);
-  cone2.rotation.y = Math.PI;
-  cone2.rotation.x = 0.08;
+  const beamMesh = new THREE.Mesh(dualBeamGeom, beamMat);
+  beamMesh.position.y = 2.35;
+  beamMesh.castShadow = false;
+  beamMesh.receiveShadow = false;
 
-  beamGroup.add(cone1, cone2);
-  root.add(beamGroup);
-
-  enableShadows(root);
-  cone1.castShadow = false;
-  cone1.receiveShadow = false;
-  cone2.castShadow = false;
-  cone2.receiveShadow = false;
-
+  root.add(towerMesh, beamMesh);
   return {
     root,
-    lighthouseBeam: beamGroup,
+    lighthouseBeam: beamMesh,
     lighthouseBeamMats: [beamMat],
   };
 }

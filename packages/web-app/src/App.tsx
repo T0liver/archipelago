@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Compass,
+  Eye,
   Flame,
   Ship,
   Sparkles,
@@ -30,7 +31,10 @@ import {
   type CornerSnapPosition,
 } from './services/desktopBridge';
 import {
+  BIOME_META,
+  BIOME_ORDER,
   computeSoundscapeContext,
+  MOOD_META,
   MOOD_ORDER,
 } from './services/exporter';
 import { StageCanvas } from './components/StageCanvas';
@@ -42,6 +46,7 @@ import { ArchipelagoDrawer } from './components/ArchipelagoDrawer';
 import { CompactCornerHud } from './components/CompactCornerHud';
 import { ProvenanceTooltip } from './components/ProvenanceTooltip';
 import { ExportModal } from './components/ExportModal';
+import { KeyboardShortcutsModal } from './components/KeyboardShortcutsModal';
 
 interface CozyToast {
   id: number;
@@ -88,11 +93,13 @@ export function App() {
     null
   );
 
-  // Studio Drawers & Modals
+  // Studio Drawers, Modals & Zen Wallpaper State
   const [tasksOpen, setTasksOpen] = useState(false);
   const [mixerOpen, setMixerOpen] = useState(false);
   const [archipelagoOpen, setArchipelagoOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [zenMode, setZenMode] = useState(false);
 
   // Sandbox Seed Input
   const [sandboxSeedPhrase, setSandboxSeedPhrase] = useState('Cozy Horizon');
@@ -226,13 +233,16 @@ export function App() {
   const enterCornerMode = useCallback(() => {
     manualCompactRef.current = true;
     setIsCompact(true);
+    setZenMode(false);
     setTasksOpen(false);
     setMixerOpen(false);
     setArchipelagoOpen(false);
     setExportOpen(false);
+    setShortcutsOpen(false);
     setHoverSummary(null);
     dioramaEngine.setCompactMode(true);
     dioramaEngine.setCameraPreset('compact_corner');
+    setCameraPreset('compact_corner');
     void setDesktopCompactCornerMode(true, cornerSnap);
   }, [cornerSnap, dioramaEngine]);
 
@@ -244,70 +254,6 @@ export function App() {
     setCameraPreset('isometric_home');
     void setDesktopCompactCornerMode(false, cornerSnap);
   }, [cornerSnap, dioramaEngine]);
-
-  // Keyboard Shortcuts (`C` for Corner Mode, `Escape` to close popovers/modals)
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      lastUserInputMsRef.current = Date.now();
-      const target = e.target as HTMLElement | null;
-      const isEditable =
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable);
-
-      if (e.key === 'Escape') {
-        setExportOpen(false);
-        setTasksOpen(false);
-        setMixerOpen(false);
-        setArchipelagoOpen(false);
-        return;
-      }
-
-      if (isEditable || e.metaKey || e.ctrlKey || e.altKey) return;
-
-      if (e.key === 'c' || e.key === 'C') {
-        e.preventDefault();
-        if (isCompact) exitCornerMode();
-        else enterCornerMode();
-      }
-    };
-
-    const onPointerActivity = () => {
-      lastUserInputMsRef.current = Date.now();
-    };
-
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('pointerdown', onPointerActivity, { passive: true });
-    window.addEventListener('pointermove', onPointerActivity, { passive: true });
-
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('pointerdown', onPointerActivity);
-      window.removeEventListener('pointermove', onPointerActivity);
-    };
-  }, [enterCornerMode, exitCornerMode, isCompact]);
-
-  // 5-Second Privacy-Safe Activity Pulse Loop (Tauri Win32 or Browser Fallback)
-  useEffect(() => {
-    if (!snapshot.timer.desktopPulseEnabled) return;
-
-    const interval = window.setInterval(() => {
-      void (async () => {
-        const desktopPulse = await pollDesktopActivityPulse();
-        if (desktopPulse) {
-          focusRelay.recordDesktopActivityPulse(desktopPulse.isActive);
-        } else {
-          const recentlyActive =
-            Date.now() - lastUserInputMsRef.current < 15_000;
-          focusRelay.recordDesktopActivityPulse(recentlyActive);
-        }
-      })();
-    }, 5000);
-
-    return () => window.clearInterval(interval);
-  }, [focusRelay, snapshot.timer.desktopPulseEnabled]);
 
   // Action Handlers
   const handleSelectBiome = useCallback(
@@ -331,6 +277,17 @@ export function App() {
     ]
   );
 
+  const handleCycleBiome = useCallback(() => {
+    const currentBiome = snapshot.world.homeIsland.seed.biome;
+    const idx = BIOME_ORDER.indexOf(currentBiome);
+    const nextBiome = BIOME_ORDER[(idx + 1) % BIOME_ORDER.length];
+    handleSelectBiome(nextBiome);
+    pushToast(
+      'info',
+      `Biome: ${BIOME_META[nextBiome].coveTitle} · ${BIOME_META[nextBiome].instrumentLabel}`
+    );
+  }, [handleSelectBiome, pushToast, snapshot.world.homeIsland.seed.biome]);
+
   const handleSelectMood = useCallback(
     (mood: MoodId) => {
       ensureAudioReady();
@@ -344,7 +301,14 @@ export function App() {
     const idx = MOOD_ORDER.indexOf(snapshot.world.mood);
     const nextMood = MOOD_ORDER[(idx + 1) % MOOD_ORDER.length];
     focusRelay.setMood(nextMood);
-  }, [ensureAudioReady, focusRelay, snapshot.world.mood]);
+    pushToast('info', `Sky mood: ${MOOD_META[nextMood].label}`);
+  }, [ensureAudioReady, focusRelay, pushToast, snapshot.world.mood]);
+
+  const handleTimelapseBloom = useCallback(() => {
+    ensureAudioReady();
+    focusRelay.triggerTimelapseBloom(10);
+    pushToast('info', 'Time-lapse bloom sprouted 10 island treasures!');
+  }, [ensureAudioReady, focusRelay, pushToast]);
 
   const handleSelectCameraPreset = useCallback(
     (preset: CameraPreset) => {
@@ -404,6 +368,195 @@ export function App() {
     []
   );
 
+  // Full Cozy Keyboard Shortcuts Suite
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      lastUserInputMsRef.current = Date.now();
+      const target = e.target as HTMLElement | null;
+      const isEditable = Boolean(
+        target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable)
+      );
+
+      if (e.key === 'Escape') {
+        if (isEditable && target) {
+          target.blur();
+        }
+        if (
+          shortcutsOpen ||
+          exportOpen ||
+          tasksOpen ||
+          mixerOpen ||
+          archipelagoOpen
+        ) {
+          setShortcutsOpen(false);
+          setExportOpen(false);
+          setTasksOpen(false);
+          setMixerOpen(false);
+          setArchipelagoOpen(false);
+          return;
+        }
+        if (zenMode) {
+          setZenMode(false);
+          return;
+        }
+        handleSelectCameraPreset('isometric_home');
+        handleFocusIsland('home');
+        return;
+      }
+
+      if (isEditable || e.metaKey || e.ctrlKey || e.altKey || e.repeat) return;
+
+      if (e.key === '?' || (e.key === '/' && e.shiftKey)) {
+        e.preventDefault();
+        setExportOpen(false);
+        setShortcutsOpen((open) => !open);
+        return;
+      }
+
+      if (e.key === ' ' || e.code === 'Space') {
+        e.preventDefault();
+        ensureAudioReady();
+        focusRelay.toggleTimer();
+        return;
+      }
+
+      switch (e.key.toLowerCase()) {
+        case 't': {
+          e.preventDefault();
+          if (isCompact) exitCornerMode();
+          if (zenMode) setZenMode(false);
+          setMixerOpen(false);
+          setExportOpen(false);
+          setShortcutsOpen(false);
+          setTasksOpen((open) => !open);
+          break;
+        }
+        case 'b': {
+          e.preventDefault();
+          handleCycleBiome();
+          break;
+        }
+        case 'm': {
+          e.preventDefault();
+          handleCycleMood();
+          break;
+        }
+        case 'l': {
+          e.preventDefault();
+          handleTimelapseBloom();
+          break;
+        }
+        case 'c': {
+          e.preventDefault();
+          if (isCompact) exitCornerMode();
+          else enterCornerMode();
+          break;
+        }
+        case 's': {
+          e.preventDefault();
+          const nextMuted = !mixer.muted;
+          handleUpdateMixer({ muted: nextMuted });
+          pushToast('info', nextMuted ? 'Soundscape muted' : 'Soundscape unmuted');
+          break;
+        }
+        case 'h': {
+          e.preventDefault();
+          if (isCompact) exitCornerMode();
+          setZenMode((prev) => {
+            const next = !prev;
+            if (next) {
+              setTasksOpen(false);
+              setMixerOpen(false);
+              setArchipelagoOpen(false);
+              setExportOpen(false);
+              setShortcutsOpen(false);
+            }
+            return next;
+          });
+          break;
+        }
+        case '1': {
+          e.preventDefault();
+          handleSelectCameraPreset('isometric_home');
+          break;
+        }
+        case '2': {
+          e.preventDefault();
+          handleSelectCameraPreset('archipelago_overview');
+          break;
+        }
+        case '3': {
+          e.preventDefault();
+          handleSelectCameraPreset('cozy_orbit');
+          break;
+        }
+        case '4': {
+          e.preventDefault();
+          handleSelectCameraPreset('compact_corner');
+          break;
+        }
+      }
+    };
+
+    const onPointerActivity = () => {
+      lastUserInputMsRef.current = Date.now();
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('pointerdown', onPointerActivity, { passive: true });
+    window.addEventListener('pointermove', onPointerActivity, { passive: true });
+
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('pointerdown', onPointerActivity);
+      window.removeEventListener('pointermove', onPointerActivity);
+    };
+  }, [
+    archipelagoOpen,
+    ensureAudioReady,
+    enterCornerMode,
+    exitCornerMode,
+    exportOpen,
+    focusRelay,
+    handleCycleBiome,
+    handleCycleMood,
+    handleFocusIsland,
+    handleSelectCameraPreset,
+    handleTimelapseBloom,
+    handleUpdateMixer,
+    isCompact,
+    mixer.muted,
+    mixerOpen,
+    pushToast,
+    shortcutsOpen,
+    tasksOpen,
+    zenMode,
+  ]);
+
+  // 5-Second Privacy-Safe Activity Pulse Loop (Tauri Win32 or Browser Fallback)
+  useEffect(() => {
+    if (!snapshot.timer.desktopPulseEnabled) return;
+
+    const interval = window.setInterval(() => {
+      void (async () => {
+        const desktopPulse = await pollDesktopActivityPulse();
+        if (desktopPulse) {
+          focusRelay.recordDesktopActivityPulse(desktopPulse.isActive);
+        } else {
+          const recentlyActive =
+            Date.now() - lastUserInputMsRef.current < 15_000;
+          focusRelay.recordDesktopActivityPulse(recentlyActive);
+        }
+      })();
+    }, 5000);
+
+    return () => window.clearInterval(interval);
+  }, [focusRelay, snapshot.timer.desktopPulseEnabled]);
+
   const openTaskCount = useMemo(
     () => snapshot.tasks.filter((t) => !t.completed).length,
     [snapshot.tasks]
@@ -418,7 +571,7 @@ export function App() {
   return (
     <main
       onPointerDownCapture={ensureAudioReady}
-      className="relative h-screen w-screen overflow-hidden bg-[#07131c] text-stone-100"
+      className="group/zen relative h-screen w-screen overflow-hidden bg-[#07131c] text-stone-100"
     >
       {/* Full-Bleed Imperative 3D Diorama Stage */}
       <StageCanvas
@@ -429,13 +582,15 @@ export function App() {
       />
 
       {/* Floating 3D Prop Provenance Pill */}
-      {!exportOpen && <ProvenanceTooltip hover={hoverSummary} />}
+      {!exportOpen && !shortcutsOpen && <ProvenanceTooltip hover={hoverSummary} />}
 
       {/* Cozy Non-Blocking Toast Celebrations */}
       {toasts.length > 0 && (
         <div
           aria-live="polite"
-          className="pointer-events-none fixed bottom-28 right-4 z-40 flex flex-col items-end gap-2 sm:right-6"
+          className={`pointer-events-none fixed right-4 z-40 flex flex-col items-end gap-2 sm:right-6 ${
+            zenMode ? 'bottom-16' : 'bottom-28'
+          }`}
         >
           {toasts.map((toast) => (
             <div
@@ -455,7 +610,7 @@ export function App() {
         </div>
       )}
 
-      {/* Adaptive Layout: Compact Corner Companion vs Full Studio HUD */}
+      {/* Adaptive Layout: Compact Corner Companion vs Zen Wallpaper vs Full Studio HUD */}
       {isCompact ? (
         <CompactCornerHud
           world={snapshot.world}
@@ -466,16 +621,25 @@ export function App() {
             ensureAudioReady();
             focusRelay.toggleTimer();
           }}
-          onTimelapseBloom={() => {
-            ensureAudioReady();
-            focusRelay.triggerTimelapseBloom(10);
-            pushToast('info', 'Time-lapse bloom sprouted 10 island treasures!');
-          }}
+          onTimelapseBloom={handleTimelapseBloom}
           onCycleMood={handleCycleMood}
           onToggleMute={() => handleUpdateMixer({ muted: !mixer.muted })}
           onSelectCornerSnap={handleSelectCornerSnap}
           onExpandStudio={exitCornerMode}
         />
+      ) : zenMode ? (
+        <div className="pointer-events-none fixed bottom-4 right-4 z-30 sm:right-5">
+          <button
+            type="button"
+            onClick={() => setZenMode(false)}
+            aria-label="Show HUD (H)"
+            title="Restore Studio HUD (Shortcut: H)"
+            className="pointer-events-auto cozy-glass-subtle flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium text-stone-200/90 opacity-0 group-hover/zen:opacity-85 hover:!opacity-100 focus-visible:!opacity-100 border border-white/15 hover:border-amber-300/45 hover:text-amber-100 transition-all duration-300"
+          >
+            <Eye className="h-3.5 w-3.5 text-amber-300" />
+            <span>Show HUD (H)</span>
+          </button>
+        </div>
       ) : (
         <>
           <TopStudioBar
@@ -486,6 +650,7 @@ export function App() {
             room={snapshot.room}
             cameraPreset={cameraPreset}
             archipelagoOpen={archipelagoOpen}
+            shortcutsOpen={shortcutsOpen}
             sandboxSeedPhrase={sandboxSeedPhrase}
             onSandboxSeedPhraseChange={setSandboxSeedPhrase}
             onSwitchHome={() => {
@@ -512,9 +677,14 @@ export function App() {
             onOpenExport={() => {
               setTasksOpen(false);
               setMixerOpen(false);
+              setShortcutsOpen(false);
               setExportOpen(true);
             }}
             onEnterCornerMode={enterCornerMode}
+            onToggleShortcuts={() => {
+              setExportOpen(false);
+              setShortcutsOpen((open) => !open);
+            }}
           />
 
           {/* Subtle Bottom-Left Island Identity & Return-Home Pill */}
@@ -629,11 +799,7 @@ export function App() {
             onResetTimer={() => focusRelay.resetTimer()}
             onSkipPhase={() => focusRelay.skipPhase()}
             onSelectDuration={(f, b) => focusRelay.setDurations(f, b)}
-            onTimelapseBloom={() => {
-              ensureAudioReady();
-              focusRelay.triggerTimelapseBloom(10);
-              pushToast('info', 'Time-lapse bloom sprouted 10 island treasures!');
-            }}
+            onTimelapseBloom={handleTimelapseBloom}
             onToggleTasks={() => {
               setMixerOpen(false);
               setTasksOpen((open) => !open);
@@ -659,6 +825,11 @@ export function App() {
           soundscape={soundscape}
           onClose={() => setExportOpen(false)}
         />
+      )}
+
+      {/* Cozy Keyboard Shortcuts Cheat-Sheet Modal */}
+      {shortcutsOpen && (
+        <KeyboardShortcutsModal onClose={() => setShortcutsOpen(false)} />
       )}
     </main>
   );

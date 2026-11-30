@@ -17,6 +17,7 @@ import {
   instantiateFocusRelay,
   instantiateSoundscape,
 } from '../src/services/engineFactory';
+import { COZY_SHORTCUT_GROUPS } from '../src/components/KeyboardShortcutsModal';
 
 describe('HUD countdown & slug formatting', () => {
   it('formats Pomodoro durations into zero-padded MM:SS', () => {
@@ -191,5 +192,32 @@ describe('engineFactory integrated subsystem wiring', () => {
     diorama.dispose();
     soundscape.dispose();
     relay.dispose();
+  });
+});
+
+describe('KeyboardShortcutsModal cheat-sheet coverage', () => {
+  it('documents every single-key cozy Studio & Zen shortcut', () => {
+    const documentedKeys = new Set(
+      COZY_SHORTCUT_GROUPS.flatMap((g) => g.items.flatMap((item) => item.keys))
+    );
+
+    for (const expectedKey of [
+      'Space',
+      'T',
+      'B',
+      'M',
+      'L',
+      'C',
+      'S',
+      '1',
+      '2',
+      '3',
+      '4',
+      'H',
+      '?',
+      'Esc',
+    ]) {
+      expect(documentedKeys.has(expectedKey)).toBe(true);
+    }
   });
 });

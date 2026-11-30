@@ -43,6 +43,7 @@ export class CozyCamera {
   private currentPreset: CameraPreset = 'isometric_home';
   private preCompactPreset: CameraPreset = 'isometric_home';
   private compactMode = false;
+  private focusedNeighborMode = false;
 
   private focusAnchor = new THREE.Vector3(0, 0, 0);
   private desiredTarget = new THREE.Vector3(0, 1.35, 0);
@@ -106,6 +107,7 @@ export class CozyCamera {
         this.preCompactPreset = this.currentPreset;
       }
       this.focusAnchor.set(0, 0, 0);
+      this.focusedNeighborMode = false;
       this.currentPreset = 'compact_corner';
     } else if (this.currentPreset === 'compact_corner') {
       this.currentPreset = this.preCompactPreset;
@@ -117,13 +119,17 @@ export class CozyCamera {
   public focusIsland(peerIdOrHome: 'home' | string, world: ArchipelagoWorldState | null): void {
     if (peerIdOrHome === 'home' || !world) {
       this.focusAnchor.set(0, 0, 0);
+      this.focusedNeighborMode = false;
     } else {
       const match = world.neighbors.find((n) => n.peerId === peerIdOrHome);
       if (match) {
         const center = getNeighborWorldCenter(match.dockIndex);
-        this.focusAnchor.set(center.x, 0, center.z);
+        // Pull anchor slightly inward toward the harbor channel so the neighbor's pier & swaying bridge stay framed
+        this.focusAnchor.set(center.x * 0.88, 0, center.z * 0.88);
+        this.focusedNeighborMode = true;
       } else {
         this.focusAnchor.set(0, 0, 0);
+        this.focusedNeighborMode = false;
       }
     }
 
@@ -135,14 +141,16 @@ export class CozyCamera {
 
   private recomputeGlideGoal(): void {
     const spec = PRESET_OFFSETS[this.currentPreset];
-    const anchorX = this.currentPreset === 'archipelago_overview' ? 0 : this.focusAnchor.x;
-    const anchorZ = this.currentPreset === 'archipelago_overview' ? 0 : this.focusAnchor.z;
+    const isOverview = this.currentPreset === 'archipelago_overview';
+    const anchorX = isOverview ? 0 : this.focusAnchor.x;
+    const anchorZ = isOverview ? 0 : this.focusAnchor.z;
+    const framingScale = !isOverview && this.focusedNeighborMode ? 1.08 : 1.0;
 
     this.desiredTarget.set(anchorX, spec.targetY, anchorZ);
     this.desiredPosition.set(
-      anchorX + spec.offset.x,
-      spec.targetY + spec.offset.y,
-      anchorZ + spec.offset.z
+      anchorX + spec.offset.x * framingScale,
+      spec.targetY + spec.offset.y * framingScale,
+      anchorZ + spec.offset.z * framingScale
     );
     this.orbitAngleRad = Math.atan2(spec.offset.z, spec.offset.x);
     this.isGliding = true;
@@ -174,8 +182,9 @@ export class CozyCamera {
       );
     }
 
-    if (this.isGliding) {
-      const alpha = Math.min(1, dt * 4.8);
+    if (this.isGliding && dt > 0) {
+      // Frame-rate-independent damped exponential interpolation
+      const alpha = 1 - Math.exp(-5.4 * dt);
       this.target.lerp(this.desiredTarget, alpha);
       this.camera.position.lerp(this.desiredPosition, alpha);
       if (this.controls) {
@@ -183,8 +192,8 @@ export class CozyCamera {
       }
 
       if (
-        this.camera.position.distanceTo(this.desiredPosition) < 0.05 &&
-        this.target.distanceTo(this.desiredTarget) < 0.03
+        this.camera.position.distanceTo(this.desiredPosition) < 0.04 &&
+        this.target.distanceTo(this.desiredTarget) < 0.025
       ) {
         this.camera.position.copy(this.desiredPosition);
         this.target.copy(this.desiredTarget);

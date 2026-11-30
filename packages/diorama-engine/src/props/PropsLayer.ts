@@ -164,8 +164,17 @@ export class PropsLayer {
     // Remove props belonging to undocked islands or rolled sandboxes
     for (const [key, rec] of this.instances.entries()) {
       if (!activeKeys.has(key)) {
+        this.releaseInstanceResources(rec.parts);
         this.group.remove(rec.parts.root);
         this.instances.delete(key);
+      }
+    }
+  }
+
+  private releaseInstanceResources(parts: BuiltPropParts): void {
+    if (parts.lighthouseBeamMats) {
+      for (const bm of parts.lighthouseBeamMats) {
+        this.cache.releaseFlareBeamMaterial(bm);
       }
     }
   }
@@ -195,6 +204,7 @@ export class PropsLayer {
       if (existing) {
         // Update coordinates if dock moved or biome switched on home island
         if (existing.biome !== island.seed.biome) {
+          this.releaseInstanceResources(existing.parts);
           this.group.remove(existing.parts.root);
           const rebuilt = buildPropArchetype(prop.kind, island.seed.biome, prop.variant, this.cache);
           rebuilt.root.position.set(worldX, worldY, worldZ);
@@ -205,10 +215,10 @@ export class PropsLayer {
             prop,
           };
           existing.parts = rebuilt;
+          existing.worldPos = rebuilt.root.position;
           existing.biome = island.seed.biome;
           this.group.add(rebuilt.root);
         } else {
-          existing.worldPos.set(worldX, worldY, worldZ);
           existing.parts.root.position.set(worldX, worldY, worldZ);
           existing.parts.root.rotation.y = slot.rotationY;
           existing.islandName = island.seed.name;
@@ -245,7 +255,7 @@ export class PropsLayer {
         islandName: island.seed.name,
         biome: island.seed.biome,
         prop,
-        worldPos: new THREE.Vector3(worldX, worldY, worldZ),
+        worldPos: parts.root.position,
         baseRotationY: slot.rotationY,
         parts,
         spring: { value: initialScale, velocity: isBrandNewSprout ? 1.8 : 0 },

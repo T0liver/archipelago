@@ -12,11 +12,18 @@ import {
 } from '@archipelago/schema';
 import { BoatsLayer } from './archipelago/BoatsLayer.ts';
 import { BridgesLayer } from './archipelago/BridgesLayer.ts';
+import {
+  BiomeParticlesLayer,
+  type BiomeParticleCounts,
+} from './atmosphere/BiomeParticlesLayer.ts';
 import { MoodDirector } from './atmosphere/MoodDirector.ts';
 import { CozyCamera } from './camera/CozyCamera.ts';
 import { OceanSurface } from './ocean/OceanSurface.ts';
 import { PropsLayer } from './props/PropsLayer.ts';
-import { IslandMeshGroup } from './terrain/IslandMeshGroup.ts';
+import {
+  IslandMeshGroup,
+  type SharedTerrainMaterials,
+} from './terrain/IslandMeshGroup.ts';
 import {
   buildWorldBathymetryField,
   computeBathymetryField,
@@ -29,6 +36,7 @@ export class DioramaEngine implements DioramaEngineAPI {
   private readonly islandsRoot: THREE.Group;
   private readonly cozyCamera: CozyCamera;
   private readonly moodDirector: MoodDirector;
+  private readonly biomeParticlesLayer: BiomeParticlesLayer;
   private readonly oceanSurface: OceanSurface;
   private readonly propsLayer: PropsLayer;
   private readonly bridgesLayer: BridgesLayer;
@@ -36,6 +44,11 @@ export class DioramaEngine implements DioramaEngineAPI {
 
   private readonly islandGroups = new Map<string, IslandMeshGroup>();
   private readonly blueprintCache = new Map<string, IslandBlueprint>();
+  private readonly sharedTerrainMaterials: SharedTerrainMaterials;
+
+  // Event-driven GPU resource lifecycle sets for headless & diagnostic leak verification
+  private readonly trackedGeometries = new Set<THREE.BufferGeometry>();
+  private readonly trackedTextures = new Set<THREE.Texture>();
 
   private bathymetry: BathymetryField;
   private bathymetrySignature = '';
@@ -70,12 +83,29 @@ export class DioramaEngine implements DioramaEngineAPI {
 
     // Start with an open-ocean fallback bathymetry field until first setWorldState()
     this.bathymetry = computeBathymetryField([]);
+    this.registerTexture(this.bathymetry.texture);
+
     this.oceanSurface = new OceanSurface(this.bathymetry.texture);
     this.scene.add(this.oceanSurface.mesh);
 
     this.islandsRoot = new THREE.Group();
     this.islandsRoot.name = 'archipelago-islands';
     this.scene.add(this.islandsRoot);
+
+    this.sharedTerrainMaterials = {
+      cliffMaterial: new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        roughness: 0.9,
+        metalness: 0.04,
+        flatShading: true,
+      }),
+      capMaterial: new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        roughness: 0.78,
+        metalness: 0.02,
+        flatShading: true,
+      }),
+    };
 
     this.propsLayer = new PropsLayer();
     this.scene.add(this.propsLayer.group);
@@ -85,6 +115,78 @@ export class DioramaEngine implements DioramaEngineAPI {
 
     this.boatsLayer = new BoatsLayer();
     this.scene.add(this.boatsLayer.group);
+
+    this.biomeParticlesLayer = new BiomeParticlesLayer();
+    this.scene.add(this.biomeParticlesLayer.group);
+
+    this.syncTrackedSceneResources();
+  }
+
+  private registerGeometry(geom: THREE.BufferGeometry): void {
+    if (this.trackedGeometries.has(geom)) return;
+    this.trackedGeometries.add(geom);
+    const onDispose = (): void => {
+      geom.removeEventListener('dispose', onDispose);
+      this.trackedGeometries.delete(geom);
+    };
+    geom.addEventListener('dispose', onDispose);
+  }
+
+  private registerTexture(tex: THREE.Texture): void {
+    if (this.trackedTextures.has(tex)) return;
+    this.trackedTextures.add(tex);
+    const onDispose = (): void => {
+      tex.removeEventListener('dispose', onDispose);
+      this.trackedTextures.delete(tex);
+    };
+    tex.addEventListener('dispose', onDispose);
+  }
+
+  private inspectMaterialTextures(mat: THREE.Material): void {
+    const withMap = mat as THREE.Material & { map?: unknown };
+    if (withMap.map instanceof THREE.Texture) {
+      this.registerTexture(withMap.map);
+    }
+    if (mat instanceof THREE.ShaderMaterial) {
+      for (const key in mat.uniforms) {
+        const val = mat.uniforms[key]?.value;
+        if (val instanceof THREE.Texture) {
+          this.registerTexture(val);
+        }
+      }
+    }
+  }
+
+  private readonly traverseStack: THREE.Object3D[] = [];
+
+  private syncTrackedSceneResources(): void {
+    if (this.disposed) return;
+    const stack = this.traverseStack;
+    stack.length = 0;
+    stack.push(this.scene);
+
+    while (stack.length > 0) {
+      const obj = stack.pop()!;
+      const maybeGeom = (obj as { geometry?: unknown }).geometry;
+      if (maybeGeom instanceof THREE.BufferGeometry) {
+        this.registerGeometry(maybeGeom);
+      }
+      const maybeMat = (obj as { material?: unknown }).material;
+      if (maybeMat instanceof THREE.Material) {
+        this.inspectMaterialTextures(maybeMat);
+      } else if (Array.isArray(maybeMat)) {
+        for (let i = 0; i < maybeMat.length; i++) {
+          const m = maybeMat[i];
+          if (m instanceof THREE.Material) {
+            this.inspectMaterialTextures(m);
+          }
+        }
+      }
+      const children = obj.children;
+      for (let i = 0; i < children.length; i++) {
+        stack.push(children[i]);
+      }
+    }
   }
 
   public mount(canvas: HTMLCanvasElement, callbacks?: DioramaEngineCallbacks): void {
@@ -153,6 +255,7 @@ export class DioramaEngine implements DioramaEngineAPI {
 
     this.cozyCamera.resize(safeW, safeH);
     this.moodDirector.setPixelRatio(effectiveDpr);
+    this.biomeParticlesLayer.setPixelRatio(effectiveDpr);
 
     if (this.renderer) {
       this.renderer.setPixelRatio(effectiveDpr);
@@ -177,22 +280,28 @@ export class DioramaEngine implements DioramaEngineAPI {
     this.moodDirector.setMood(world.mood);
     this.moodDirector.syncIslands(world);
 
-    // 1. Sync Home & Docked Neighbor Island terrain meshes
+    const bpLookup = (isl: IslandState): IslandBlueprint => this.getBlueprint(isl);
+
+    // 1. Sync Home & Docked Neighbor Island terrain meshes using shared cached blueprints
     const activeIslandKeys = new Set<string>();
 
     const homeKey = `home::${world.homeIsland.id}`;
     activeIslandKeys.add(homeKey);
+    const homeBp = bpLookup(world.homeIsland);
     const existingHome = this.islandGroups.get(homeKey);
     if (existingHome) {
       existingHome.setWorldPosition(0, 0);
-      existingHome.rebuildIfSeedChanged(world.homeIsland.seed);
+      existingHome.rebuildIfSeedChanged(world.homeIsland.seed, homeBp);
       existingHome.updateBadge(undefined);
     } else {
       const createdHome = new IslandMeshGroup(
         world.homeIsland.id,
         world.homeIsland.seed,
         0,
-        0
+        0,
+        undefined,
+        homeBp,
+        this.sharedTerrainMaterials
       );
       this.islandGroups.set(homeKey, createdHome);
       this.islandsRoot.add(createdHome.group);
@@ -202,6 +311,7 @@ export class DioramaEngine implements DioramaEngineAPI {
       const nKey = `peer::${neighbor.peerId}`;
       activeIslandKeys.add(nKey);
       const center = getNeighborWorldCenter(neighbor.dockIndex);
+      const neighborBp = bpLookup(neighbor.island);
       const badge = {
         displayName: neighbor.displayName,
         phase: neighbor.phase,
@@ -211,7 +321,7 @@ export class DioramaEngine implements DioramaEngineAPI {
       const existingPeer = this.islandGroups.get(nKey);
       if (existingPeer) {
         existingPeer.setWorldPosition(center.x, center.z);
-        existingPeer.rebuildIfSeedChanged(neighbor.island.seed);
+        existingPeer.rebuildIfSeedChanged(neighbor.island.seed, neighborBp);
         existingPeer.updateBadge(badge);
       } else {
         const createdPeer = new IslandMeshGroup(
@@ -219,7 +329,9 @@ export class DioramaEngine implements DioramaEngineAPI {
           neighbor.island.seed,
           center.x,
           center.z,
-          badge
+          badge,
+          neighborBp,
+          this.sharedTerrainMaterials
         );
         this.islandGroups.set(nKey, createdPeer);
         this.islandsRoot.add(createdPeer.group);
@@ -239,16 +351,19 @@ export class DioramaEngine implements DioramaEngineAPI {
     if (nextSig !== this.bathymetrySignature) {
       const prevTexture = this.bathymetry.texture;
       this.bathymetry = buildWorldBathymetryField(world, this.blueprintCache);
+      this.registerTexture(this.bathymetry.texture);
       this.bathymetrySignature = nextSig;
       this.oceanSurface.setBathymetryTexture(this.bathymetry.texture);
       prevTexture.dispose();
     }
 
-    // 3. Sync Props, Catenary Bridges & Sailing Lantern Boats
-    const bpLookup = (isl: IslandState): IslandBlueprint => this.getBlueprint(isl);
+    // 3. Sync Props, Catenary Bridges, Sailing Lantern Boats & Biome Ambient Particles
     this.propsLayer.syncWorld(world, bpLookup);
     this.bridgesLayer.syncWorld(world, bpLookup);
     this.boatsLayer.syncWorld(world, bpLookup);
+    this.biomeParticlesLayer.syncWorld(world, bpLookup);
+
+    this.syncTrackedSceneResources();
   }
 
   public getWorldState(): ArchipelagoWorldState | null {
@@ -257,6 +372,7 @@ export class DioramaEngine implements DioramaEngineAPI {
 
   public setMood(mood: MoodId): void {
     this.moodDirector.setMood(mood);
+    this.biomeParticlesLayer.setMood(mood);
     if (this.worldState && this.worldState.mood !== mood) {
       this.worldState = {
         ...this.worldState,
@@ -292,6 +408,7 @@ export class DioramaEngine implements DioramaEngineAPI {
       const pos = tip ?? res.worldPos;
       this.oceanSurface.spawnRipple(pos.x, pos.z, 0.95);
     }
+    this.syncTrackedSceneResources();
   }
 
   public getCanvas(): HTMLCanvasElement | null {
@@ -308,10 +425,17 @@ export class DioramaEngine implements DioramaEngineAPI {
     return {
       fps: Math.round(this.smoothedFps),
       drawCalls: this.renderer ? this.renderer.info.render.calls : 0,
-      geometries: this.renderer ? this.renderer.info.memory.geometries : 0,
-      textures: this.renderer ? this.renderer.info.memory.textures : 0,
+      geometries: this.renderer
+        ? this.renderer.info.memory.geometries
+        : this.trackedGeometries.size,
+      textures: this.renderer ? this.renderer.info.memory.textures : this.trackedTextures.size,
       propCount: this.propsLayer.getPropCount(),
     };
+  }
+
+  /** Diagnostic breakdown of active ambient particles across all 4 biomes */
+  public getBiomeParticleCounts(): BiomeParticleCounts {
+    return this.biomeParticlesLayer.getBiomeParticleCounts();
   }
 
   /**
@@ -340,6 +464,7 @@ export class DioramaEngine implements DioramaEngineAPI {
     this.propsLayer.update(dtSeconds, this.elapsedSeconds, nocturnalGlow);
     this.bridgesLayer.update(dtSeconds, this.elapsedSeconds, nocturnalGlow);
     this.boatsLayer.update(nowEpochMs, this.elapsedSeconds, nocturnalGlow);
+    this.biomeParticlesLayer.update(dtSeconds, this.elapsedSeconds);
   }
 
   /** Exposes current spring scale of a prop for deterministic spring emergence tests */
@@ -500,12 +625,15 @@ export class DioramaEngine implements DioramaEngineAPI {
     }
     this.islandGroups.clear();
     this.blueprintCache.clear();
+    this.sharedTerrainMaterials.cliffMaterial.dispose();
+    this.sharedTerrainMaterials.capMaterial.dispose();
 
     this.bathymetry.texture.dispose();
     this.oceanSurface.dispose();
     this.propsLayer.dispose();
     this.bridgesLayer.dispose();
     this.boatsLayer.dispose();
+    this.biomeParticlesLayer.dispose();
     this.moodDirector.dispose();
 
     this.canvas = null;

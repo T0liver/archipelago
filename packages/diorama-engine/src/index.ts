@@ -7,6 +7,11 @@ export function createDioramaEngine(): DioramaEngineAPI {
 
 export { DioramaEngine } from './DioramaEngine.ts';
 export {
+  BiomeParticlesLayer,
+  MAX_BIOME_PARTICLES,
+  type BiomeParticleCounts,
+} from './atmosphere/BiomeParticlesLayer.ts';
+export {
   BATHYMETRY_HALF_EXTENT,
   BATHYMETRY_RESOLUTION,
   buildWorldBathymetryField,
