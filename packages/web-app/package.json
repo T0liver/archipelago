@@ -11,7 +11,10 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@archipelago/diorama-engine": "*",
+    "@archipelago/focus-relay": "*",
     "@archipelago/schema": "*",
+    "@archipelago/soundscape": "*",
     "lucide-react": "^0.477.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"

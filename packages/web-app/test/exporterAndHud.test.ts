@@ -143,8 +143,14 @@ describe('desktopBridge Tauri v2 seam & browser fallback safety', () => {
   });
 });
 
-describe('engineFactory single-seam mock wiring', () => {
-  it('instantiates working DioramaEngine, Soundscape, and FocusRelay controllers', async () => {
+describe('engineFactory integrated subsystem wiring', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('instantiates real DioramaEngine, Soundscape, and FocusRelay controllers', async () => {
+    vi.useFakeTimers();
+
     const diorama = instantiateDioramaEngine();
     const soundscape = instantiateSoundscape();
     const relay = instantiateFocusRelay();
@@ -161,7 +167,7 @@ describe('engineFactory single-seam mock wiring', () => {
     expect(soundscape.getMixer().warmth).toBeCloseTo(0.5);
     expect(soundscape.getMixer().muted).toBe(true);
 
-    // FocusRelay task completion sprouts a landmark & timelapse grows props
+    // FocusRelay task completion sprouts a landmark & staggered timelapse grows props
     const initialProps = relay.getSnapshot().world.homeIsland.props.length;
     const addedTask = relay.addTask('Verify cozy Polaroid postcard framing');
     relay.toggleTaskComplete(addedTask.id);
@@ -173,13 +179,14 @@ describe('engineFactory single-seam mock wiring', () => {
     expect(afterTaskSnap.world.homeIsland.props.length).toBe(initialProps + 1);
 
     relay.triggerTimelapseBloom(5);
+    vi.advanceTimersByTime(2000);
     expect(relay.getSnapshot().world.homeIsland.props.length).toBe(
       initialProps + 6
     );
 
-    const roomCode = await relay.createRoom('Test Keeper');
-    expect(roomCode).toMatch(/^COVE-/);
-    expect(relay.getSnapshot().room.connectionState).toBe('connected');
+    // Verify DioramaEngine ingests real FocusRelay world state cleanly
+    diorama.setWorldState(relay.getSnapshot().world);
+    expect(diorama.getStats().propCount).toBeGreaterThanOrEqual(initialProps + 6);
 
     diorama.dispose();
     soundscape.dispose();

@@ -1,24 +1,35 @@
-import {
-  createMockDioramaEngine,
-  createMockSoundscape,
-  createMockFocusRelay,
-  type DioramaEngineAPI,
-  type SoundscapeAPI,
-  type FocusRelayAPI,
+import { createDioramaEngine } from '@archipelago/diorama-engine';
+import { createFocusRelay, DEFAULT_RELAY_URL } from '@archipelago/focus-relay';
+import { createSoundscape } from '@archipelago/soundscape';
+import type {
+  DioramaEngineAPI,
+  FocusRelayAPI,
+  SoundscapeAPI,
 } from '@archipelago/schema';
 
+function resolveBrowserRelayUrl(): string {
+  if (typeof window !== 'undefined' && window.location?.host) {
+    if (window.location.port === '4318') {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      return `${proto}//${window.location.host}/ws`;
+    }
+  }
+  return DEFAULT_RELAY_URL;
+}
+
 /**
- * Single subsystem seam for Wave 1 -> Wave 2 integration.
- * Wave 2 replaces these three mock factories with the real package constructors.
+ * Integrated Wave 2 subsystem constructors wiring real 3D Diorama, WebAudio Soundscape, and Focus Relay.
  */
 export function instantiateDioramaEngine(): DioramaEngineAPI {
-  return createMockDioramaEngine();
+  return createDioramaEngine();
 }
 
 export function instantiateSoundscape(): SoundscapeAPI {
-  return createMockSoundscape();
+  return createSoundscape();
 }
 
 export function instantiateFocusRelay(): FocusRelayAPI {
-  return createMockFocusRelay();
+  return createFocusRelay({
+    defaultRelayUrl: resolveBrowserRelayUrl(),
+  });
 }

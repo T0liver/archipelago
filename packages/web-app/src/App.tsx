@@ -587,11 +587,15 @@ export function App() {
               }
               onCreateRoom={async (displayName) => {
                 const code = await focusRelay.createRoom(displayName);
-                pushToast('info', `Room ${code} opened — share code with friends!`);
+                if (code) {
+                  pushToast('info', `Room ${code} opened — share code with friends!`);
+                }
               }}
               onJoinRoom={async (code, displayName) => {
                 await focusRelay.joinRoom(code, displayName);
-                pushToast('info', `Docked into Archipelago room ${code}`);
+                if (focusRelay.getSnapshot().room.connectionState === 'connected') {
+                  pushToast('info', `Docked into Archipelago room ${code}`);
+                }
               }}
               onLeaveRoom={() => {
                 focusRelay.leaveRoom();
