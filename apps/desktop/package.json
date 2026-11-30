@@ -6,9 +6,9 @@
   "scripts": {
     "icons": "node scripts/generateIcons.mjs",
     "typecheck": "cargo check --manifest-path src-tauri/Cargo.toml",
-    "test": "cargo test --manifest-path src-tauri/Cargo.toml",
-    "dev": "tauri dev",
-    "build": "tauri build"
+    "desktop:test": "cargo test --manifest-path src-tauri/Cargo.toml",
+    "desktop:dev": "tauri dev",
+    "desktop:build": "tauri build"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.2.0"

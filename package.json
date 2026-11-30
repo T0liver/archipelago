@@ -12,7 +12,10 @@
     "test": "vitest run",
     "build": "npm run build --workspaces --if-present",
     "dev": "npm --workspace @archipelago/web-app run dev",
-    "relay": "npm --workspace @archipelago/focus-relay run start"
+    "relay": "npm --workspace @archipelago/focus-relay run start",
+    "desktop:dev": "npm --workspace @archipelago/desktop run desktop:dev",
+    "desktop:build": "npm --workspace @archipelago/desktop run desktop:build",
+    "desktop:test": "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml"
   },
   "devDependencies": {
     "@types/node": "^22.13.0",
