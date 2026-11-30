@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>@archipelago/soundscape · Generative WebAudio Studio</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0b131e;
+        --panel: rgba(19, 31, 47, 0.86);
+        --panel-border: rgba(148, 163, 184, 0.16);
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --accent: #38bdf8;
+        --accent-soft: rgba(56, 189, 248, 0.16);
+        --emerald: #34d399;
+        --amber: #fbbf24;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100vh;
+        font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+        background:
+          radial-gradient(circle at 18% 12%, rgba(56, 189, 248, 0.12), transparent 42%),
+          radial-gradient(circle at 85% 82%, rgba(52, 211, 153, 0.1), transparent 44%),
+          var(--bg);
+        color: var(--text);
+        padding: 24px;
+      }
+
+      .studio {
+        max-width: 1180px;
+        margin: 0 auto;
+        display: grid;
+        gap: 18px;
+      }
+
+      .header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 14px;
+        padding: 18px 22px;
+        background: var(--panel);
+        border: 1px solid var(--panel-border);
+        border-radius: 16px;
+        backdrop-filter: blur(14px);
+      }
+
+      .title-block h1 {
+        margin: 0;
+        font-size: 1.25rem;
+        font-weight: 650;
+        letter-spacing: -0.01em;
+      }
+
+      .title-block p {
+        margin: 4px 0 0;
+        font-size: 0.85rem;
+        color: var(--muted);
+      }
+
+      .transport {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 10px;
+      }
+
+      button {
+        appearance: none;
+        border: 1px solid var(--panel-border);
+        background: rgba(30, 41, 59, 0.78);
+        color: var(--text);
+        font-family: inherit;
+        font-size: 0.84rem;
+        font-weight: 550;
+        padding: 8px 14px;
+        border-radius: 10px;
+        cursor: pointer;
+        transition: transform 0.08s ease, background 0.15s ease, border-color 0.15s ease;
+      }
+
+      button:hover {
+        background: rgba(51, 65, 85, 0.88);
+        border-color: rgba(148, 163, 184, 0.35);
+      }
+
+      button:active {
+        transform: scale(0.98);
+      }
+
+      button.primary {
+        background: linear-gradient(135deg, #0ea5e9, #10b981);
+        border-color: transparent;
+        color: #04131d;
+        font-weight: 700;
+      }
+
+      button.active {
+        background: var(--accent-soft);
+        border-color: var(--accent);
+        color: #e0f2fe;
+      }
+
+      .badge {
+        font-size: 0.76rem;
+        padding: 5px 10px;
+        border-radius: 999px;
+        background: rgba(15, 23, 42, 0.8);
+        border: 1px solid var(--panel-border);
+        color: var(--muted);
+      }
+
+      .badge.live {
+        color: var(--emerald);
+        border-color: rgba(52, 211, 153, 0.38);
+      }
+
+      .visualizer-card {
+        position: relative;
+        background: rgba(9, 16, 28, 0.92);
+        border: 1px solid var(--panel-border);
+        border-radius: 16px;
+        overflow: hidden;
+        height: 185px;
+      }
+
+      #spectrum-canvas {
+        width: 100%;
+        height: 100%;
+        display: block;
+      }
+
+      .viz-overlay {
+        position: absolute;
+        top: 12px;
+        left: 16px;
+        right: 16px;
+        display: flex;
+        justify-content: space-between;
+        pointer-events: none;
+        font-size: 0.78rem;
+        color: var(--muted);
+      }
+
+      .grid-two {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+        gap: 18px;
+      }
+
+      .card {
+        background: var(--panel);
+        border: 1px solid var(--panel-border);
+        border-radius: 16px;
+        padding: 18px 20px;
+      }
+
+      .card h2 {
+        margin: 0 0 14px;
+        font-size: 0.95rem;
+        font-weight: 600;
+        color: #e2e8f0;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+      }
+
+      .slider-row {
+        display: grid;
+        grid-template-columns: 145px 1fr 48px;
+        align-items: center;
+        gap: 12px;
+        margin-bottom: 11px;
+        font-size: 0.84rem;
+      }
+
+      .slider-row:last-child {
+        margin-bottom: 0;
+      }
+
+      input[type='range'] {
+        width: 100%;
+        accent-color: var(--accent);
+        cursor: pointer;
+      }
+
+      .val {
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+        color: var(--muted);
+        font-size: 0.8rem;
+      }
+
+      .pill-group {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-bottom: 14px;
+      }
+
+      .section-label {
+        font-size: 0.76rem;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--muted);
+        margin: 10px 0 7px;
+      }
+
+      .soundboard-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+        gap: 8px;
+      }
+
+      .cue-btn {
+        text-align: left;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        padding: 9px 12px;
+      }
+
+      .cue-btn span.sub {
+        font-size: 0.72rem;
+        color: var(--muted);
+        font-weight: 400;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="studio">
+      <header class="header">
+        <div class="title-block">
+          <h1>@archipelago/soundscape · Audition Studio</h1>
+          <p>100% Procedural Zero-Asset WebAudio Synth · 4 Cozy Stems · Pentatonic Lookahead Engine</p>
+        </div>
+        <div class="transport">
+          <span id="status-badge" class="badge">Locked (Click Play)</span>
+          <span id="stream-badge" class="badge">Capture Tap: Idle</span>
+          <button id="btn-play" class="primary">Unlock &amp; Play Soundscape</button>
+          <button id="btn-mute">Mute: Off</button>
+        </div>
+      </header>
+
+      <section class="visualizer-card">
+        <canvas id="spectrum-canvas" width="1140" height="185"></canvas>
+        <div class="viz-overlay">
+          <span id="harmony-readout">Pine · F Major Pentatonic / Maj9</span>
+          <span id="dsp-readout">Cutoff: 3450 Hz · Note Density: 30%</span>
+        </div>
+      </section>
+
+      <div class="grid-two">
+        <section class="card">
+          <h2>4-Stem Cozy Mixer &amp; Master Limiter</h2>
+          <div class="slider-row">
+            <label for="slider-master">Master Bus</label>
+            <input id="slider-master" type="range" min="0" max="100" value="75" />
+            <span id="val-master" class="val">75%</span>
+          </div>
+          <div class="slider-row">
+            <label for="slider-melody">Melody &amp; Pads</label>
+            <input id="slider-melody" type="range" min="0" max="100" value="65" />
+            <span id="val-melody" class="val">65%</span>
+          </div>
+          <div class="slider-row">
+            <label for="slider-ocean">Tidal Ocean Surf</label>
+            <input id="slider-ocean" type="range" min="0" max="100" value="55" />
+            <span id="val-ocean" class="val">55%</span>
+          </div>
+          <div class="slider-row">
+            <label for="slider-rainWind">Rain &amp; Breeze</label>
+            <input id="slider-rainWind" type="range" min="0" max="100" value="35" />
+            <span id="val-rainWind" class="val">35%</span>
+          </div>
+          <div class="slider-row">
+            <label for="slider-warmth">Vinyl &amp; Hearth</label>
+            <input id="slider-warmth" type="range" min="0" max="100" value="40" />
+            <span id="val-warmth" class="val">40%</span>
+          </div>
+
+          <div class="section-label" style="margin-top: 18px">Island Growth &amp; Co-Focus Context</div>
+          <div class="slider-row">
+            <label for="slider-flora">Flora Count</label>
+            <input id="slider-flora" type="range" min="0" max="40" value="8" />
+            <span id="val-flora" class="val">8</span>
+          </div>
+          <div class="slider-row">
+            <label for="slider-landmarks">Landmarks</label>
+            <input id="slider-landmarks" type="range" min="0" max="8" value="2" />
+            <span id="val-landmarks" class="val">2</span>
+          </div>
+          <div class="slider-row">
+            <label for="slider-bridges">Bridges</label>
+            <input id="slider-bridges" type="range" min="0" max="6" value="1" />
+            <span id="val-bridges" class="val">1</span>
+          </div>
+        </section>
+
+        <section class="card">
+          <h2>Biome Voice, Atmospheric Mood &amp; Phase</h2>
+          <div class="section-label">Biome Instrument &amp; Scale</div>
+          <div id="biome-buttons" class="pill-group"></div>
+
+          <div class="section-label">Atmospheric Mood (Filter &amp; Weather)</div>
+          <div id="mood-buttons" class="pill-group"></div>
+
+          <div class="section-label">Focus Timer Phase</div>
+          <div id="phase-buttons" class="pill-group"></div>
+
+          <div class="section-label">Load @archipelago/schema Showcase Preset</div>
+          <div id="preset-buttons" class="pill-group"></div>
+        </section>
+      </div>
+
+      <div class="grid-two">
+        <section class="card">
+          <h2>
+            <span>3D Toybox Foley Soundboard (8 Cues)</span>
+            <button id="btn-burst" style="font-size: 0.74rem; padding: 5px 10px">
+              Rapid Burst Test (Rate Limiter)
+            </button>
+          </h2>
+          <div id="toybox-buttons" class="soundboard-grid"></div>
+        </section>
+
+        <section class="card">
+          <h2>Pomodoro &amp; Lantern Boat Milestones (5 Chimes)</h2>
+          <div id="milestone-buttons" class="soundboard-grid"></div>
+        </section>
+      </div>
+    </div>
+
+    <script type="module" src="./src/devHarness.ts"></script>
+  </body>
+</html>

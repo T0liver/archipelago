@@ -1,0 +1,21 @@
+{
+  "name": "@archipelago/soundscape",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "dev": "vite --open dev.html",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@archipelago/schema": "*"
+  },
+  "devDependencies": {
+    "vite": "^6.2.0"
+  }
+}
