@@ -1,0 +1,313 @@
+name: Release Desktop Companion
+
+on:
+  push:
+    branches:
+      - release
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify TypeScript & Unit Tests
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck TypeScript workspaces
+        run: >-
+          npm run typecheck
+          --workspace @archipelago/schema
+          --workspace @archipelago/diorama-engine
+          --workspace @archipelago/soundscape
+          --workspace @archipelago/focus-relay
+          --workspace @archipelago/web-app
+
+      - name: Run Vitest suite
+        run: npm test
+
+  build:
+    name: Build (${{ matrix.label }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows
+            label: Windows x64
+            os: windows-latest
+            rustup_targets: x86_64-pc-windows-msvc
+            tauri_target: x86_64-pc-windows-msvc
+          - platform: linux
+            label: Linux x64
+            os: ubuntu-22.04
+            rustup_targets: x86_64-unknown-linux-gnu
+            tauri_target: x86_64-unknown-linux-gnu
+          - platform: macos
+            label: macOS Universal
+            os: macos-latest
+            rustup_targets: aarch64-apple-darwin,x86_64-apple-darwin
+            tauri_target: universal-apple-darwin
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "npm"
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Read version from tauri.conf.json
+        id: meta
+        shell: bash
+        run: |
+          VERSION=$(node -p "JSON.parse(require('node:fs').readFileSync('apps/desktop/src-tauri/tauri.conf.json', 'utf8')).version")
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux Tauri v2 & AppImage system packages
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libfuse2 \
+            xdg-utils
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rustup_targets }}
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop/src-tauri -> target"
+          key: ${{ matrix.platform }}-${{ matrix.tauri_target }}
+
+      - name: Pre-build web frontend for Tauri context check
+        run: npm --workspace @archipelago/web-app run build
+
+      - name: Run native Rust unit tests
+        run: npm run desktop:test
+
+      - name: Build Tauri v2 desktop companion
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: npm --workspace @archipelago/desktop exec -- tauri build --target ${{ matrix.tauri_target }}
+
+      - name: Stage Windows installer & portable assets
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $releaseDir = "apps/desktop/src-tauri/target/${{ matrix.tauri_target }}/release"
+          New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
+
+          $nsis = Get-ChildItem -Path "$releaseDir/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          if (-not $nsis) { throw "NSIS installer not found in $releaseDir/bundle/nsis" }
+          Copy-Item $nsis.FullName "release-assets/Archipelago-$ver-windows-x64-setup.exe"
+
+          $msi = Get-ChildItem -Path "$releaseDir/bundle/msi/*.msi" | Select-Object -First 1
+          if (-not $msi) { throw "MSI installer not found in $releaseDir/bundle/msi" }
+          Copy-Item $msi.FullName "release-assets/Archipelago-$ver-windows-x64.msi"
+
+          $binPath = "$releaseDir/archipelago-desktop.exe"
+          if (-not (Test-Path $binPath)) { throw "Portable binary not found at $binPath" }
+          New-Item -ItemType Directory -Force -Path "portable-stage" | Out-Null
+          Copy-Item $binPath "portable-stage/Archipelago.exe"
+          Compress-Archive -Path "portable-stage/*" -DestinationPath "release-assets/Archipelago-$ver-windows-x64-portable.zip" -Force
+
+          Get-ChildItem "release-assets"
+
+      - name: Stage Linux installer & portable assets
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ steps.meta.outputs.version }}"
+          RELEASE_DIR="apps/desktop/src-tauri/target/${{ matrix.tauri_target }}/release"
+          mkdir -p release-assets
+
+          DEB_FILE=$(find "${RELEASE_DIR}/bundle/deb" -maxdepth 1 -type f -name "*.deb" | head -n 1)
+          test -n "${DEB_FILE}"
+          cp "${DEB_FILE}" "release-assets/Archipelago-${VER}-linux-amd64.deb"
+
+          RPM_FILE=$(find "${RELEASE_DIR}/bundle/rpm" -maxdepth 1 -type f -name "*.rpm" | head -n 1)
+          test -n "${RPM_FILE}"
+          cp "${RPM_FILE}" "release-assets/Archipelago-${VER}-linux-x86_64.rpm"
+
+          APPIMAGE_FILE=$(find "${RELEASE_DIR}/bundle/appimage" -maxdepth 1 -type f -name "*.AppImage" | head -n 1)
+          test -n "${APPIMAGE_FILE}"
+          cp "${APPIMAGE_FILE}" "release-assets/Archipelago-${VER}-linux-x86_64-portable.AppImage"
+          chmod +x "release-assets/Archipelago-${VER}-linux-x86_64-portable.AppImage"
+
+          ls -lh release-assets
+
+      - name: Stage macOS Universal installer & portable assets
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ steps.meta.outputs.version }}"
+          RELEASE_DIR="apps/desktop/src-tauri/target/${{ matrix.tauri_target }}/release"
+          mkdir -p release-assets
+
+          DMG_FILE=$(find "${RELEASE_DIR}/bundle/dmg" -maxdepth 1 -type f -name "*.dmg" | head -n 1)
+          test -n "${DMG_FILE}"
+          cp "${DMG_FILE}" "release-assets/Archipelago-${VER}-macos-universal.dmg"
+
+          APP_BUNDLE="${RELEASE_DIR}/bundle/macos/Archipelago.app"
+          test -d "${APP_BUNDLE}"
+          if [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            codesign --force --deep --sign - "${APP_BUNDLE}"
+          fi
+          ditto -c -k --sequesterRsrc --keepParent \
+            "${APP_BUNDLE}" \
+            "release-assets/Archipelago-${VER}-macos-universal-portable.zip"
+
+          ls -lh release-assets
+
+      - name: Upload ${{ matrix.platform }} release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-${{ matrix.platform }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Read release version
+        id: meta
+        run: |
+          VERSION=$(node -p "JSON.parse(require('node:fs').readFileSync('apps/desktop/src-tauri/tauri.conf.json', 'utf8')).version")
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-assets-*
+          path: dist-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist-assets
+          chmod +x *.AppImage || true
+          sha256sum Archipelago-* | sort -k 2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update Git tag & GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -fa "${TAG}" -m "Archipelago ${TAG}" "${GITHUB_SHA}"
+          git push origin "refs/tags/${TAG}" --force
+
+          cat <<EOF > RELEASE_NOTES.md
+          ## Archipelago Desktop Companion ${TAG}
+
+          Native Tauri v2 desktop & Always-on-Top Corner Companion builds for Windows, Linux, and macOS.
+
+          ### Downloads by Platform
+
+          #### Windows (x64 — Windows 10/11)
+          - **Installer (NSIS):** \`Archipelago-${VERSION}-windows-x64-setup.exe\`
+          - **Installer (MSI):** \`Archipelago-${VERSION}-windows-x64.msi\`
+          - **Portable (ZIP):** \`Archipelago-${VERSION}-windows-x64-portable.zip\` *(extract \`Archipelago.exe\` anywhere and run — no installation required)*
+
+          #### Linux (x64 — glibc >= 2.35)
+          - **Installer (Debian / Ubuntu):** \`Archipelago-${VERSION}-linux-amd64.deb\`
+          - **Installer (Fedora / RHEL / openSUSE):** \`Archipelago-${VERSION}-linux-x86_64.rpm\`
+          - **Portable (AppImage):** \`Archipelago-${VERSION}-linux-x86_64-portable.AppImage\` *(\`chmod +x\` and run directly)*
+
+          #### macOS (Universal — Apple Silicon & Intel)
+          - **Installer (DMG):** \`Archipelago-${VERSION}-macos-universal.dmg\`
+          - **Portable (App Bundle ZIP):** \`Archipelago-${VERSION}-macos-universal-portable.zip\`
+
+          > **Note on unsigned builds:** Until code-signing certificates are configured, Windows SmartScreen may show *"More info -> Run anyway"*, and macOS Gatekeeper may require \`xattr -cr /Applications/Archipelago.app\` (or *Right-click -> Open*) on first launch.
+
+          ### Checksums
+          Verify downloads against \`SHA256SUMS.txt\` attached below.
+          EOF
+
+          AUTO_NOTES=$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+            -f tag_name="${TAG}" \
+            -f target_commitish="${GITHUB_SHA}" \
+            --jq .body 2>/dev/null || true)
+
+          if [ -n "${AUTO_NOTES}" ]; then
+            printf "\n---\n\n%s\n" "${AUTO_NOTES}" >> RELEASE_NOTES.md
+          fi
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Updating existing GitHub Release ${TAG}..."
+            gh release edit "${TAG}" \
+              --title "Archipelago ${TAG}" \
+              --notes-file RELEASE_NOTES.md \
+              --draft=false \
+              --prerelease=false \
+              --latest
+            gh release upload "${TAG}" dist-assets/* --clobber
+          else
+            echo "Creating new GitHub Release ${TAG}..."
+            gh release create "${TAG}" dist-assets/* \
+              --verify-tag \
+              --title "Archipelago ${TAG}" \
+              --notes-file RELEASE_NOTES.md \
+              --latest
+          fi

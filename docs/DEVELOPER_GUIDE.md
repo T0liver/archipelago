@@ -92,7 +92,7 @@ Runs Vite automatically via `beforeDevCommand` and opens the native Windows shel
 npm run desktop:dev
 ```
 
-To regenerate the procedural `.png` and multi-frame Windows `.ico` icons from scratch (zero external dependencies, pure `node:zlib`):
+To regenerate the procedural `.png`, multi-frame Windows `.ico`, and macOS `.icns` icons from scratch (zero external dependencies, pure `node:zlib`):
 
 ```bash
 npm --workspace @archipelago/desktop run icons
@@ -133,7 +133,31 @@ npm run desktop:build
 
 ---
 
-## 5. Common extension recipes
+## 5. Releasing the desktop companion
+
+`.github/workflows/release-desktop.yml` builds and publishes cross-platform **Installer** and **Portable** desktop builds whenever commits are pushed to the `release` branch (or triggered manually via `workflow_dispatch`):
+
+- **Windows (`x64`):** NSIS `*-setup.exe`, WiX `*.msi`, and standalone `*-portable.zip` (`Archipelago.exe`)
+- **Linux (`x64`, Ubuntu 22.04 baseline):** `*.deb`, `*.rpm`, and single-file `*-portable.AppImage`
+- **macOS (`universal-apple-darwin` — Apple Silicon + Intel):** `*.dmg` and `*-portable.zip` (`Archipelago.app`)
+- **Checksums:** `SHA256SUMS.txt`
+
+### Cutting or updating a release
+
+1. **(When releasing a new version)** Bump `"version"` consistently across:
+   - `apps/desktop/src-tauri/tauri.conf.json` *(canonical source read by the release workflow for the `v<version>` Git tag)*
+   - `apps/desktop/src-tauri/Cargo.toml`
+   - `apps/desktop/package.json`
+   - `package.json`
+2. Push your verified commit to the `release` branch:
+   ```bash
+   git push origin main:release
+   ```
+3. Once the `verify` job and all three OS matrix builds succeed, the `publish` job tags the commit as `v<version>` and creates (or updates in-place if `v<version>` already exists) the published GitHub Release using the built-in `GITHUB_TOKEN`.
+
+---
+
+## 6. Common extension recipes
 
 ### Adding a new structure or flora `PropKind`
 1. Add the union member to `PropKind` in `packages/schema/src/types.ts` and configure its preferred `AnchorSlotZone` (`shore_pier`, `terrace_flora`, `terrace_clearing`, or `highland_landmark`) in `packages/schema/src/blueprint.ts`.

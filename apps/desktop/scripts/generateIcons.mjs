@@ -311,11 +311,33 @@ function encodeIcoWithPngFrames(frames) {
   return Buffer.concat([header, ...frames.map((f) => f.png)]);
 }
 
+function encodeIcnsWithPngFrames(entries) {
+  const chunks = entries.map(({ osType, png }) => {
+    if (osType.length !== 4) {
+      throw new Error(`Invalid ICNS OSType: ${osType}`);
+    }
+    const chunkLen = 8 + png.length;
+    const chunk = Buffer.alloc(chunkLen);
+    chunk.write(osType, 0, 4, 'ascii');
+    chunk.writeUInt32BE(chunkLen, 4);
+    png.copy(chunk, 8);
+    return chunk;
+  });
+
+  const bodyLen = chunks.reduce((sum, c) => sum + c.length, 0);
+  const totalLen = 8 + bodyLen;
+  const header = Buffer.alloc(8);
+  header.write('icns', 0, 4, 'ascii');
+  header.writeUInt32BE(totalLen, 4);
+
+  return Buffer.concat([header, ...chunks]);
+}
+
 function generateAllIcons() {
   fs.mkdirSync(ICONS_DIR, { recursive: true });
 
   const pngBySize = new Map();
-  for (const size of [16, 32, 48, 128, 256, 512]) {
+  for (const size of [16, 32, 48, 64, 128, 256, 512]) {
     const rgba = renderIconRgba(size);
     pngBySize.set(size, encodeRgbaPng(size, size, rgba));
   }
@@ -339,8 +361,22 @@ function generateAllIcons() {
   ]);
   fs.writeFileSync(path.join(ICONS_DIR, 'icon.ico'), icoBuffer);
 
+  const icnsBuffer = encodeIcnsWithPngFrames([
+    { osType: 'icp4', png: pngBySize.get(16) },
+    { osType: 'icp5', png: pngBySize.get(32) },
+    { osType: 'icp6', png: pngBySize.get(64) },
+    { osType: 'ic07', png: pngBySize.get(128) },
+    { osType: 'ic08', png: pngBySize.get(256) },
+    { osType: 'ic09', png: pngBySize.get(512) },
+    { osType: 'ic11', png: pngBySize.get(32) },
+    { osType: 'ic12', png: pngBySize.get(64) },
+    { osType: 'ic13', png: pngBySize.get(256) },
+    { osType: 'ic14', png: pngBySize.get(512) },
+  ]);
+  fs.writeFileSync(path.join(ICONS_DIR, 'icon.icns'), icnsBuffer);
+
   console.log(
-    `Generated Archipelago RGBA PNG & ICO icons in ${path.relative(process.cwd(), ICONS_DIR)}`
+    `Generated Archipelago RGBA PNG, ICO & ICNS icons in ${path.relative(process.cwd(), ICONS_DIR)}`
   );
 }
 
